@@ -13,13 +13,13 @@
 - `Sub-Store`：订阅源管理与导出
 - `mihomo-sync`：订阅同步、流量缓存、面板管理 API
 
-当前组件版本（2026-10-24）：
+当前组件版本（2026-12-08）：
 
 | 组件 | 版本 |
 | --- | --- |
-| Mihomo | 1.19.33 |
-| MetaCubeXD | 1.273.1 |
-| Sub-Store | 2.43.1 |
+| Mihomo | 1.19.34 |
+| MetaCubeXD | 1.278.1 |
+| Sub-Store | 2.44.43 |
 | Nginx | 1.31.8 |
 | Python | 3.12.15 |
 | Playwright | 1.64.1 |

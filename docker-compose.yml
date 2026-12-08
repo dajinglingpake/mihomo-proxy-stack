@@ -5,7 +5,7 @@ x-service-dns: &service-dns
 
 services:
   mihomo:
-    image: metacubex/mihomo:v1.19.33
+    image: metacubex/mihomo:v1.19.34
     container_name: mihomo
     restart: unless-stopped
     network_mode: host
@@ -21,13 +21,13 @@ services:
       - ./scripts/start-mihomo.sh:/start-mihomo.sh:ro
 
   metacubexd:
-    image: mihomo-metacubexd:${METACUBEXD_VERSION:-1.273.1}
+    image: mihomo-metacubexd:${METACUBEXD_VERSION:-1.278.1}
     build:
       context: .
       dockerfile: Dockerfile.metacubexd
       args:
-        METACUBEXD_VERSION: ${METACUBEXD_VERSION:-1.273.1}
-        CONFIG_HELPER_CACHE_BUST: ${CONFIG_HELPER_CACHE_BUST:-v12739-device-access-pac}
+        METACUBEXD_VERSION: ${METACUBEXD_VERSION:-1.278.1}
+        CONFIG_HELPER_CACHE_BUST: ${CONFIG_HELPER_CACHE_BUST:-v12781-device-access-pac}
     container_name: metacubexd
     restart: unless-stopped
     network_mode: host
@@ -52,7 +52,7 @@ services:
       - ./portal-nginx.conf:/etc/nginx/conf.d/default.conf:ro
 
   sub-store:
-    image: xream/sub-store:2.43.1
+    image: xream/sub-store:2.44.43
     container_name: sub-store
     restart: unless-stopped
     dns: *service-dns

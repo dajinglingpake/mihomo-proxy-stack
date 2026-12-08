@@ -20,12 +20,12 @@ COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
 PORT="${PORT:-3001}"
 REBUILD="${REBUILD:-1}"
 PULL_TIMEOUT_SECONDS="${PULL_TIMEOUT_SECONDS:-}"
-METACUBEXD_VERSION="${METACUBEXD_VERSION:-1.273.1}"
+METACUBEXD_VERSION="${METACUBEXD_VERSION:-1.278.1}"
 
 default_cache_bust() {
   local value
   value="$(sed -n 's/.*CONFIG_HELPER_CACHE_BUST: \${CONFIG_HELPER_CACHE_BUST:-\([^}]*\)}.*/\1/p' "${COMPOSE_FILE:-docker-compose.yml}" | head -n 1)"
-  printf '%s' "${value:-v12739-device-access-pac}"
+  printf '%s' "${value:-v12781-device-access-pac}"
 }
 
 CONFIG_HELPER_CACHE_BUST="${CONFIG_HELPER_CACHE_BUST:-$(default_cache_bust)}"
@@ -35,8 +35,8 @@ MIHOMO_SYNC_IMAGE="mihomo-sync:$MIHOMO_SYNC_VERSION"
 PING0_BROWSER_IMAGE="mihomo-ping0-browser:${PING0_BROWSER_VERSION:-local}"
 REMOTE_IMAGE_TAR="${REMOTE_IMAGE_TAR:-$REMOTE_DIR/.mihomo-project-images.tar}"
 EXTERNAL_IMAGES=(
-  "metacubex/mihomo:v1.19.33"
-  "xream/sub-store:2.43.1"
+  "metacubex/mihomo:v1.19.34"
+  "xream/sub-store:2.44.43"
   "nginx:1.31.8-alpine"
 )
 
