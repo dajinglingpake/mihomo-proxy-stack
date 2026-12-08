@@ -138,6 +138,49 @@ sync_project() {
     -cf - . | ssh_remote "tar -C $(shell_quote "$REMOTE_DIR") -xmf -"
 }
 
+sync_panel_files() {
+  local archive archive_arg status=0
+  archive="$(ssh_remote 'mktemp /tmp/mihomo-panel.XXXXXX')"
+  archive_arg="$(shell_quote "$archive")"
+  local files=(ui-overrides/metacubexd/config-helper.js scripts/auto_sync.py)
+
+  if tar -C "$ROOT" -cf - "${files[@]}" | ssh_remote "cat > $archive_arg"; then
+    sudo_remote "cd $(shell_quote "$REMOTE_DIR") &&
+      for file in ${files[*]}; do
+        temp=\$(mktemp \"\$file.panel.XXXXXX\") || exit 1
+        if cp -p \"\$file\" \"\$temp\" &&
+            tar -xOf $archive_arg \"\$file\" > \"\$temp\" &&
+            mv \"\$temp\" \"\$file\"; then
+          :
+        else
+          rm -f \"\$temp\"
+          exit 1
+        fi
+      done" || status=$?
+  else
+    status=$?
+  fi
+  ssh_remote "rm -f $archive_arg" || true
+  return "$status"
+}
+
+upgrade_panel() {
+  require_cmd sha256sum
+  local helper_hash
+  helper_hash="$(sha256sum ui-overrides/metacubexd/config-helper.js)"
+  CONFIG_HELPER_CACHE_BUST="v${METACUBEXD_VERSION//./}-panel-${helper_hash:0:8}"
+  echo "[panel 1/3] Syncing panel and detection code..."
+  sync_panel_files
+  echo "[panel 2/3] Building the remote panel image..."
+  sudo_remote "cd $(shell_quote "$REMOTE_DIR") && docker build --pull=false -f Dockerfile.metacubexd \
+    --build-arg $(shell_quote "METACUBEXD_VERSION=$METACUBEXD_VERSION") \
+    --build-arg $(shell_quote "CONFIG_HELPER_CACHE_BUST=$CONFIG_HELPER_CACHE_BUST") \
+    -t $(shell_quote "$METACUBEXD_IMAGE") ."
+  echo "[panel 3/3] Updating the panel and detection service..."
+  compose_remote "up -d --no-deps --force-recreate --no-build metacubexd mihomo-sync"
+  wait_for_panel
+}
+
 wait_for_panel() {
   for _ in $(seq 1 30); do
     if html="$(curl -fsS "http://$REMOTE_HOST:$PORT" 2>/dev/null)"; then
@@ -167,7 +210,7 @@ wait_for_panel() {
 
 MODE="${1:-upgrade}"
 case "$MODE" in
-  upgrade) ;;
+  upgrade|panel) ;;
   status)
     require_cmd sshpass
     require_var REMOTE_HOST
@@ -178,23 +221,28 @@ case "$MODE" in
     exit 0
     ;;
   *)
-    echo "Usage: $0 [upgrade|status]" >&2
+    echo "Usage: $0 [upgrade|panel|status]" >&2
     exit 1
     ;;
 esac
 
-echo "[1/6] Checking local tools..."
 require_cmd sshpass
 require_cmd tar
 require_cmd curl
-require_cmd docker
-if [ -n "$PULL_TIMEOUT_SECONDS" ]; then
-  require_cmd timeout
-fi
 require_var REMOTE_HOST
 require_var REMOTE_USER
 require_var REMOTE_PASS
 require_var SUDO_PASS
+
+if [ "$MODE" = panel ]; then
+  upgrade_panel
+fi
+
+echo "[1/6] Checking local tools..."
+require_cmd docker
+if [ -n "$PULL_TIMEOUT_SECONDS" ]; then
+  require_cmd timeout
+fi
 
 echo "[2/6] Checking remote Docker..."
 ssh_remote "test -d $(shell_quote "$REMOTE_DIR") || true"

@@ -807,7 +807,7 @@
       #custom-proxy-group-modal .cpg-delay.cpg-testing {
         color: #8dc1ff;
       }
-      #custom-proxy-group-modal .cpg-ping0 {
+      #custom-proxy-group-modal .cpg-quality {
         width: 170px;
         min-width: 170px;
         overflow: hidden;
@@ -820,25 +820,53 @@
         font-variant-numeric: tabular-nums;
         color: #93a4b8;
       }
-      #custom-proxy-group-modal .cpg-ping0.ok {
-        color: #86efac;
+      #custom-proxy-group-modal button.cpg-quality {
+        display: grid;
+        gap: 4px;
+        height: auto;
+        min-height: 32px;
+        padding: 5px 8px;
+        text-align: left;
       }
-      #custom-proxy-group-modal .cpg-ping0.warn {
-        color: #facc15;
+      #custom-proxy-group-modal .cpg-quality-exit {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 2px 6px;
+        padding-top: 3px;
+        border-top: 1px solid rgba(71, 85, 105, 0.38);
+        color: var(--color-base-content);
+        text-align: left;
       }
-      #custom-proxy-group-modal .cpg-ping0.bad {
+      #custom-proxy-group-modal .cpg-quality-exit strong {
+        font-weight: 700;
+      }
+      #custom-proxy-group-modal .cpg-quality-exit strong.bad {
         color: #fca5a5;
       }
-      #custom-proxy-group-modal .cpg-ping0.cpg-testing {
-        display: inline-flex;
-        justify-content: flex-end;
+      #custom-proxy-group-modal .cpg-quality.ok {
+        color: #86efac;
       }
-      #custom-proxy-group-modal .cpg-ping0.cpg-ping0-clickable {
+      #custom-proxy-group-modal .cpg-quality.warn {
+        color: #facc15;
+      }
+      #custom-proxy-group-modal .cpg-quality.bad {
+        color: #fca5a5;
+      }
+      #custom-proxy-group-modal .cpg-quality.cpg-testing {
+        display: inline-flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        gap: 4px;
+      }
+      #custom-proxy-group-modal .cpg-quality.cpg-quality-clickable {
         cursor: pointer;
+      }
+      #custom-proxy-group-modal .cpg-quality-clickable > span:first-child {
         text-decoration: underline dotted rgba(147, 164, 184, 0.5);
         text-underline-offset: 2px;
       }
-      .cpg-ping0-panel {
+      .cpg-quality-panel {
         position: fixed;
         z-index: 2147483000;
         width: 300px;
@@ -857,7 +885,7 @@
         text-align: left;
         white-space: normal;
       }
-      .cpg-ping0-panel .cpg-panel-head {
+      .cpg-quality-panel .cpg-panel-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -866,13 +894,13 @@
         padding-bottom: 6px;
         border-bottom: 1px solid rgba(148, 163, 184, 0.18);
       }
-      .cpg-ping0-panel .cpg-panel-title {
+      .cpg-quality-panel .cpg-panel-title {
         font-weight: 600;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .cpg-ping0-panel .cpg-panel-close {
+      .cpg-quality-panel .cpg-panel-close {
         flex: 0 0 auto;
         padding: 1px 6px;
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -882,17 +910,17 @@
         font-size: 11px;
         cursor: pointer;
       }
-      .cpg-ping0-panel .cpg-panel-row {
+      .cpg-quality-panel .cpg-panel-row {
         display: flex;
         align-items: baseline;
         justify-content: space-between;
         gap: 10px;
       }
-      .cpg-ping0-panel .cpg-panel-row span {
+      .cpg-quality-panel .cpg-panel-row span {
         flex: 0 0 auto;
         color: #93a4b8;
       }
-      .cpg-ping0-panel .cpg-panel-row b {
+      .cpg-quality-panel .cpg-panel-row b {
         min-width: 0;
         flex: 1 1 auto;
         font-weight: 500;
@@ -901,20 +929,20 @@
         overflow-wrap: anywhere;
         word-break: break-word;
       }
-      .cpg-ping0-panel .cpg-panel-steps,
-      .cpg-ping0-panel .cpg-panel-notes {
+      .cpg-quality-panel .cpg-panel-steps,
+      .cpg-quality-panel .cpg-panel-notes {
         color: #cbd5e1;
       }
-      .cpg-ping0-panel .cpg-panel-notes {
+      .cpg-quality-panel .cpg-panel-notes {
         margin-top: 6px;
         padding-top: 6px;
         border-top: 1px dashed rgba(148, 163, 184, 0.22);
         color: #fbbf24;
       }
-      .cpg-ping0-panel .cpg-panel-error {
+      .cpg-quality-panel .cpg-panel-error {
         color: #fca5a5;
       }
-      .cpg-ping0-panel .cpg-panel-actions {
+      .cpg-quality-panel .cpg-panel-actions {
         display: flex;
         flex-wrap: wrap;
         gap: 6px;
@@ -922,7 +950,7 @@
         padding-top: 8px;
         border-top: 1px solid rgba(148, 163, 184, 0.18);
       }
-      .cpg-ping0-panel .cpg-panel-btn {
+      .cpg-quality-panel .cpg-panel-btn {
         padding: 3px 9px;
         border: 1px solid rgba(148, 163, 184, 0.3);
         border-radius: 6px;
@@ -932,19 +960,13 @@
         text-decoration: none;
         cursor: pointer;
       }
-      .cpg-ping0-panel .cpg-panel-btn:hover {
+      .cpg-quality-panel .cpg-panel-btn:hover {
         background: rgba(148, 163, 184, 0.22);
       }
-      .cpg-ping0-panel .cpg-panel-btn.primary {
+      .cpg-quality-panel .cpg-panel-btn.primary {
         border-color: rgba(96, 165, 250, 0.5);
         background: rgba(96, 165, 250, 0.18);
         color: #bfdbfe;
-      }
-      #custom-proxy-group-modal .cpg-ping0-tip {
-        align-self: center;
-        color: #86efac;
-        font-size: 11px;
-        white-space: nowrap;
       }
       #custom-proxy-group-modal .cpg-spinner {
         width: 10px;
@@ -1174,12 +1196,15 @@
         #custom-proxy-group-modal .cpg-row.cpg-selected-row {
           grid-template-columns: auto minmax(0, 1fr) auto;
         }
-        #custom-proxy-group-modal .cpg-selected-row .cpg-ping0 {
+        #custom-proxy-group-modal .cpg-selected-row .cpg-quality {
           grid-column: 2 / -1;
           justify-self: start;
           width: auto;
           min-width: 0;
           text-align: left;
+        }
+        #custom-proxy-group-modal button.cpg-quality {
+          min-height: 44px;
         }
         #custom-proxy-group-modal .cpg-selected-row .cpg-small-actions {
           grid-column: 2 / -1;
@@ -1403,210 +1428,103 @@
     return `<span class="cpg-delay ${nodeDelayClass(result)}"${dataName}${title}>${escapeHtml(nodeDelayText(result))}</span>`;
   }
 
-  function nodePing0Result(editor, name) {
-    return editor.ping0Results?.[name] || { state: "idle" };
+  function nodeQualityResult(editor, name) {
+    return editor.qualityResults?.[name] || { state: "idle" };
   }
 
-  function nodePing0Class(result) {
-    if (result.state === "testing") return "cpg-testing";
-    if (result.state === "error") return "bad";
-    if (result.state !== "ok") return "";
-    // 降级结果没有风控值，用中性色，不要装成「纯净」
-    if (result.degraded) return "warn";
-    if (result.risk <= 25) return "ok";
-    if (result.risk <= 50) return "warn";
-    return "bad";
-  }
-
-  function ping0CachedAge(result) {
-    const seconds = Number(result.cachedAge);
-    if (!result.cached || !Number.isFinite(seconds)) return "";
-    if (seconds < 60) return "刚刚";
-    if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前`;
-    return `${Math.round(seconds / 3600)} 小时前`;
-  }
-
-  function nodeAiAvailability(result) {
-    if (result.state === "testing") return { text: "AI 检测中", stars: "", className: "cpg-testing" };
-    if (result.state !== "ok") return { text: result.state === "error" ? "AI 失败" : "AI 未测", stars: "", className: "bad" };
-    if (result.degraded) {
-      if (result.hosting || result.proxyExit) return { text: "AI 不推荐", stars: "", className: "bad" };
-      return { text: "AI 待定", stars: "", className: "warn" };
+  function qualitySummary(result, exit) {
+    if (result.state === "error") {
+      return { text: exit ? "评分未测得" : "出口检测失败", className: "bad" };
     }
-    const scene = String(result.scene || "");
-    const match = scene.match(/AI\s*应用\s*((?:★|☆)\s*){1,5}(✅|❌)/i);
-    if (!match) return { text: "AI 待定", stars: "", className: "warn" };
-    const stars = (match[0].match(/[★☆]/g) || []).join("");
+    if (result.state !== "ok") return { text: "未测", className: "" };
+    const score = Number.isFinite(result.trustScore) ? `信誉 ${result.trustScore}/100` : "信誉待定";
     return {
-      text: match[2] === "✅" ? "AI" : "AI 不推荐",
-      stars,
-      starCount: (stars.match(/★/g) || []).length,
-      className: match[2] === "✅" ? "ok" : "bad",
+      text: [score, result.ipType, result.proxyExit && "代理"].filter(Boolean).join(" · "),
+      className: result.proxyExit ? "warn" : "",
     };
   }
 
-  function nodePing0Text(result) {
-    const ai = nodeAiAvailability(result);
-    if (result.state !== "ok") return ai.text;
-    const shared = result.shared || "未知";
-    const starCount = ai.starCount ?? (ai.stars.match(/★/g) || []).length;
-    const ipType = result.ipType || "类型未知";
-    return `${ai.text} ${starCount}星 · 共 ${shared} · 风控 ${result.risk ?? "待定"} · ${ipType}`;
+  function nodeQualityMarkup(editor, name) {
+    const result = nodeQualityResult(editor, name);
+    const dataName = ` data-cpg-quality-name="${escapeHtml(name)}"`;
+    const exit = editor.exitResults?.[name];
+    const googleRegion = exit?.googleRegion;
+    const exitMarkup = exit || result.state === "error" ? `
+      <span class="cpg-quality-exit">
+        <span>Google 地区</span>
+        <strong class="${googleRegion === "中国" ? "bad" : ""}">${escapeHtml(googleRegion || "未测得")}</strong>
+      </span>
+    ` : "";
+    if (result.state === "testing") {
+      return `<span class="cpg-quality cpg-testing"${dataName}><span class="cpg-spinner"></span>${exitMarkup}</span>`;
+    }
+    const summary = qualitySummary(result, exit);
+    return `<button type="button" class="cpg-quality ${summary.className} cpg-quality-clickable"${dataName} title="点击查看出口详情">
+      <span>${escapeHtml(summary.text)}</span>
+      ${exitMarkup}
+    </button>`;
   }
 
-  function ping0DetailRows(result) {
-    if (result.state !== "ok") return [];
-    const asn = [result.asn, result.asnName].filter(Boolean).join(" ");
+  function qualityPanelHtml(editor, name) {
+    const result = nodeQualityResult(editor, name);
+    const exit = editor.exitResults?.[name];
     const rows = [
-      result.degraded
-        ? ["风控", "待定（ping0 被挡，见下方说明）"]
-        : ["风控", `${result.risk}${result.riskLabel ? `（${result.riskLabel}）` : ""}`],
-      ["出口 IP", result.ip],
-      ["位置", result.location],
+      ["Google 地区（未登录）", exit?.googleRegion],
+      ["出口 IP", exit?.ip],
+      ["IP 数据库地区", result.ip === exit?.ip && result.location],
+      ["Cloudflare 地区", exit?.country],
+      ["Net.Coffee 信誉", Number.isFinite(result.trustScore) ? `${result.trustScore}/100` : ""],
       ["IP 类型", result.ipType],
-      ["原生 IP", result.native ? "是" : "否"],
-    ];
-    if (result.degraded && result.proxyExit !== undefined) {
-      rows.push(["已知代理出口", result.proxyExit ? "是" : "否"]);
-    }
-    rows.push(
-      ["ASN", asn],
-      ["企业", result.orgName && result.orgName !== result.asnName ? result.orgName : ""],
-      ["共享人数", result.shared],
-      ["适用场景", result.scene],
+      ["代理标记", result.state === "ok" && (result.proxyExit ? "有" : "无")],
+      ["ASN", [result.asn, result.asnName].filter(Boolean).join(" ")],
+      ["分类", result.rating],
       ["rDNS", result.rdns],
-    );
-    return rows.filter(([, value]) => String(value || "").trim() !== "");
-  }
-
-  // 后端缓存按出口 IP 索引，界面上看不到条目数，只要有节点显示「缓存」就说明有可清的
-  function hasPing0Cache(editor) {
-    return Object.values(editor.ping0Results || {}).some((result) => result && result.cached);
-  }
-
-  async function clearPing0Cache(editor) {
-    try {
-      const payload = await api("/ping0-cache-clear", { method: "POST", body: "{}" });
-      const removed = Number(payload?.removed) || 0;
-      editor.ping0CacheTip = removed ? `已清除 ${removed} 条，重测即可刷新` : "没有可清除的缓存";
-      // 界面上那些「复用 N 分钟前」的结果已经跟着失效，别再挂在那儿误导人
-      for (const [name, result] of Object.entries(editor.ping0Results || {})) {
-        if (result && result.cached) editor.ping0Results[name] = { state: "idle" };
-      }
-    } catch (error) {
-      editor.ping0CacheTip = `清除失败：${error?.message || error}`;
-    }
-    renderCustomGroupModal();
-    const tip = editor.ping0CacheTip;
-    setTimeout(() => {
-      if (editor.ping0CacheTip !== tip) return;
-      editor.ping0CacheTip = "";
-      if (state.customEditor === editor) renderCustomGroupModal();
-    }, 3000);
-  }
-
-  function ping0DetailNotes(result) {
-    const notes = [];
-    if (result.degraded) {
-      notes.push(
-        result.note ||
-          "ping0 对这条出口弹了 Cloudflare 验证，已改用备用数据源，因此没有风控百分比",
-      );
-      if (result.source) notes.push(`数据来源：${result.source}`);
-      if (result.cached) notes.push("降级结果只缓存 10 分钟，之后会自动重新尝试 ping0");
-    }
-    if (result.cached) {
-      notes.push(`同一出口 IP 已检测过，这里复用 ${ping0CachedAge(result)}的结果`);
-    }
-    return notes;
-  }
-
-  function nodePing0Markup(editor, name) {
-    const result = nodePing0Result(editor, name);
-    const dataName = ` data-cpg-ping0-name="${escapeHtml(name)}"`;
+    ].filter(([, value]) => value);
+    const details = rows.map(([label, value]) =>
+      `<div class="cpg-panel-row"><span>${escapeHtml(label)}</span><b>${escapeHtml(value)}</b></div>`,
+    ).join("");
+    let status = "";
     if (result.state === "testing") {
-      return `<span class="cpg-ping0 cpg-testing"${dataName}><span class="cpg-spinner"></span></span>`;
-    }
-    // 这一列宽度有限且 overflow 会被截断，详情与操作都放进点击展开的面板里
-    const label = nodePing0Text(result);
-    const ai = nodeAiAvailability(result);
-    const clickable = result.state === "testing" ? "" : " cpg-ping0-clickable";
-    return `<button type="button" class="cpg-ping0 ${ai.className}${clickable}"${dataName} title="点击查看 Ping0 详情">${escapeHtml(label)}</button>`;
-  }
-
-  function ping0PanelHtml(editor, name) {
-    const result = nodePing0Result(editor, name);
-    const rows = ping0DetailRows(result);
-    const notes = ping0DetailNotes(result);
-    const body = [];
-    if (result.state === "testing") {
-      body.push('<div class="cpg-muted">正在检测…</div>');
+      status = '<div class="cpg-muted">正在检测…</div>';
     } else if (result.state === "error") {
-      body.push(`<div class="cpg-panel-error">${escapeHtml(result.error || "检测失败")}</div>`);
-    } else if (rows.length) {
-      body.push(
-        `<div class="cpg-panel-rows">${rows
-          .map(
-            ([label, value]) =>
-              `<div class="cpg-panel-row"><span>${escapeHtml(label)}</span><b>${escapeHtml(value)}</b></div>`,
-          )
-          .join("")}</div>`,
-      );
-    } else {
-      body.push('<div class="cpg-muted">还没有测过这个节点</div>');
-    }
-    if (notes.length) {
-      body.push(
-        `<div class="cpg-panel-notes">${notes
-          .map((note) => `<div>${escapeHtml(note)}</div>`)
-          .join("")}</div>`,
-      );
+      status = `<div class="cpg-panel-error">${escapeHtml(result.error || "检测失败")}</div>`;
+    } else if (!rows.length) {
+      status = '<div class="cpg-muted">还没有测过这个节点</div>';
     }
 
-    const actions = [];
-    if (result.state !== "testing") {
-      actions.push(
-        `<button type="button" class="cpg-panel-btn" data-cpg-ping0-refresh="${escapeHtml(name)}">${
-          result.state === "ok" ? "重新检测（忽略缓存）" : "检测这个节点"
-        }</button>`,
-      );
-    }
-    if (result.degraded && result.url) {
-      actions.push(
-        `<a class="cpg-panel-btn" href="${escapeHtml(result.url)}" target="_blank" rel="noopener noreferrer">打开 Ping0 页面</a>`,
-      );
-    }
-    if (hasPing0Cache(editor)) {
-      actions.push(
-        `<button type="button" class="cpg-panel-btn" data-cpg-ping0-clear>清除全部缓存</button>`,
-      );
-    }
     return `
       <div class="cpg-panel-head">
         <span class="cpg-panel-title">${escapeHtml(name)}</span>
-        <button type="button" class="cpg-panel-close" data-cpg-ping0-close="1">关闭</button>
+        <button type="button" class="cpg-panel-close" data-cpg-quality-close="1">关闭</button>
       </div>
-      <div class="cpg-panel-body">${body.join("")}</div>
-      ${actions.length ? `<div class="cpg-panel-actions">${actions.join("")}</div>` : ""}
+      <div class="cpg-panel-body">
+        ${status}
+        ${exit?.googleError ? `<div class="cpg-panel-error">Google 地区未测得 · ${escapeHtml(exit.googleError)}</div>` : ""}
+        ${details ? `<div class="cpg-panel-rows">${details}</div>` : ""}
+      </div>
+      <div class="cpg-panel-actions">
+        ${result.state !== "testing" ? `<button type="button" class="cpg-panel-btn" data-cpg-quality-refresh="${escapeHtml(name)}">${rows.length ? "重新检测" : "检测这个节点"}</button>` : ""}
+        ${exit?.ip ? `<a class="cpg-panel-btn" href="https://ip.net.coffee/ip/${encodeURIComponent(exit.ip)}" target="_blank" rel="noopener noreferrer">打开 Net.Coffee</a>` : ""}
+      </div>
     `;
   }
 
-  function closePing0Panel() {
-    document.getElementById("cpg-ping0-panel")?.remove();
+  function closeQualityPanel() {
+    document.getElementById("cpg-quality-panel")?.remove();
   }
 
-  function renderPing0Panel(editor, name, anchor) {
-    const existing = document.getElementById("cpg-ping0-panel");
+  function renderQualityPanel(editor, name, anchor) {
+    const existing = document.getElementById("cpg-quality-panel");
     if (existing && existing.dataset.cpgNode === name) {
       existing.remove();
       return;
     }
     existing?.remove();
     const panel = document.createElement("div");
-    panel.id = "cpg-ping0-panel";
-    panel.className = "cpg-ping0-panel";
+    panel.id = "cpg-quality-panel";
+    panel.className = "cpg-quality-panel";
     panel.dataset.cpgNode = name;
-    panel.innerHTML = ping0PanelHtml(editor, name);
+    panel.innerHTML = qualityPanelHtml(editor, name);
     document.body.appendChild(panel);
 
     const rect = anchor?.getBoundingClientRect?.();
@@ -1626,10 +1544,10 @@
     }
   }
 
-  function refreshPing0Panel(editor, name) {
-    const panel = document.getElementById("cpg-ping0-panel");
+  function refreshQualityPanel(editor, name) {
+    const panel = document.getElementById("cpg-quality-panel");
     if (!panel || panel.dataset.cpgNode !== name) return;
-    panel.innerHTML = ping0PanelHtml(editor, name);
+    panel.innerHTML = qualityPanelHtml(editor, name);
   }
 
   function updateNodeDelayMarkup(editor, name) {
@@ -1643,15 +1561,15 @@
     return true;
   }
 
-  function updateNodePing0Markup(editor, name) {
+  function updateNodeQualityMarkup(editor, name) {
     const modal = document.getElementById("custom-proxy-group-modal");
     if (!modal || state.customEditor !== editor) return false;
-    const target = [...modal.querySelectorAll("[data-cpg-ping0-name]")].find(
-      (node) => node.dataset.cpgPing0Name === name,
+    const target = [...modal.querySelectorAll("[data-cpg-quality-name]")].find(
+      (node) => node.dataset.cpgQualityName === name,
     );
     if (!target) return false;
-    target.outerHTML = nodePing0Markup(editor, name);
-    refreshPing0Panel(editor, name);
+    target.outerHTML = nodeQualityMarkup(editor, name);
+    refreshQualityPanel(editor, name);
     return true;
   }
 
@@ -1664,49 +1582,32 @@
   }
 
   async function testNodeExitIp(name) {
-    const payload = await api(`/proxy-exit-ip?proxy=${encodeURIComponent(name)}`);
-    if (!payload?.ip) throw new Error("未获取到出口 IP");
-    return payload.ip;
-  }
-
-  async function loadCachedPing0Results(editor) {
-    try {
-      const results = await api("/proxy-ping0-cache");
-      if (state.customEditor !== editor) return;
-      for (const [name, payload] of Object.entries(results || {})) {
-        if (payload && !editor.ping0Results[name]) {
-          editor.ping0Results[name] = { state: "ok", ...payload, cached: true };
-          updateNodePing0Markup(editor, name);
-        }
-      }
-    } catch (_) {
-      // 缓存读取失败不影响正常手动检测
-    }
-  }
-
-  async function testNodePing0Ip(ip, fresh = false) {
-    const payload = await api(
-      `/proxy-ping0-ip?ip=${encodeURIComponent(ip)}${fresh ? "&fresh=1" : ""}`,
-    );
-    // 降级结果没有风控百分比，靠 degraded 标记区分，别当成失败
-    if (!payload || (!Number.isFinite(Number(payload.risk)) && !payload.degraded)) {
-      throw new Error("未获取到风控值");
-    }
+    const payload = await api(`/proxy-exit-ip?provider=cloudflare&proxy=${encodeURIComponent(name)}`);
+    if (!payload?.ip && !payload?.googleRegion) throw new Error("未获取到出口结果");
     return payload;
   }
 
-  async function refreshNodePing0(editor, name) {
-    editor.ping0Results[name] = { state: "testing" };
-    updateNodePing0Markup(editor, name);
+  async function testNodeQuality(ip) {
+    const payload = await api(`/proxy-net-coffee?ip=${encodeURIComponent(ip)}`);
+    if (!payload?.ip) throw new Error("未获取到 Net.Coffee 结果");
+    return payload;
+  }
+
+  async function refreshNodeQuality(editor, name) {
+    if (nodeQualityResult(editor, name).state === "testing") return;
+    delete editor.exitResults[name];
+    editor.qualityResults[name] = { state: "testing" };
+    updateNodeQualityMarkup(editor, name);
     try {
-      const ip = editor.exitIps?.[name] || (await testNodeExitIp(name));
-      editor.exitIps[name] = ip;
-      const payload = await testNodePing0Ip(ip, true);
-      editor.ping0Results[name] = { state: "ok", ...payload };
+      const exit = await testNodeExitIp(name);
+      editor.exitResults[name] = exit;
+      updateNodeQualityMarkup(editor, name);
+      if (!exit.ip) throw new Error("未获取到 Net.Coffee 评分需要的出口 IP");
+      editor.qualityResults[name] = { state: "ok", ...(await testNodeQuality(exit.ip)) };
     } catch (error) {
-      editor.ping0Results[name] = { state: "error", error: String(error?.message || error) };
+      editor.qualityResults[name] = { state: "error", error: String(error?.message || error) };
     }
-    updateNodePing0Markup(editor, name);
+    updateNodeQualityMarkup(editor, name);
   }
 
   function sortSelectedByDelay(editor) {
@@ -1725,11 +1626,14 @@
   async function testNodesDelay(names) {
     const editor = state.customEditor;
     if (!editor || !names.length) return;
-    const queue = [...new Set(names.filter(Boolean))];
+    const queue = [...new Set(names)].filter(
+      (name) => name && nodeQualityResult(editor, name).state !== "testing",
+    );
     if (!queue.length) return;
     queue.forEach((name) => {
       editor.delayResults[name] = { state: "testing" };
-      editor.ping0Results[name] = { state: "testing" };
+      editor.qualityResults[name] = { state: "testing" };
+      delete editor.exitResults[name];
     });
     const modal = document.getElementById("custom-proxy-group-modal");
     const hasAllDelayNodes = modal && queue.every((name) =>
@@ -1737,7 +1641,7 @@
     );
     if (!hasAllDelayNodes) renderCustomGroupModal();
     queue.forEach((name) => updateNodeDelayMarkup(editor, name));
-    queue.forEach((name) => updateNodePing0Markup(editor, name));
+    queue.forEach((name) => updateNodeQualityMarkup(editor, name));
 
     let delayCursor = 0;
     const delayWorker = async () => {
@@ -1752,38 +1656,38 @@
       }
     };
 
-    // Ping0 检测会切换同一个 Mihomo 策略组，必须串行，否则多个节点会互相覆盖出口。
-    // 延迟检测与它分开运行，延迟结果可以先持续显示，不会被 Ping0 的验证等待卡住。
-    const pingWorker = async () => {
-      // 第一阶段只切换节点获取出口 IP，完成后所有节点都恢复到原线路。
+    const qualityWorker = async () => {
+      // 获取出口会临时切换策略组，因此逐个测量。评分按实测 IP 查询，可复用同一出口的请求。
+      const byIp = new Map();
+      const checks = [];
       for (const name of queue) {
+        if (state.customEditor !== editor) break;
         try {
-          editor.exitIps[name] = await testNodeExitIp(name);
+          const exit = await testNodeExitIp(name);
+          if (state.customEditor !== editor) break;
+          editor.exitResults[name] = exit;
+          updateNodeQualityMarkup(editor, name);
+          if (!exit.ip) throw new Error("未获取到 Net.Coffee 评分需要的出口 IP");
+          if (!byIp.has(exit.ip)) byIp.set(exit.ip, testNodeQuality(exit.ip));
+          checks.push(byIp.get(exit.ip).then(
+            (result) => { editor.qualityResults[name] = { state: "ok", ...result }; },
+            (error) => {
+              editor.qualityResults[name] = { state: "error", error: error?.message || "评分失败" };
+            },
+          ).then(() => updateNodeQualityMarkup(editor, name)));
         } catch (error) {
-          editor.ping0Results[name] = { state: "error", error: error?.message || "获取出口 IP 失败" };
-          if (state.customEditor === editor) updateNodePing0Markup(editor, name);
+          editor.qualityResults[name] = { state: "error", error: error?.message || "获取出口 IP 失败" };
+          updateNodeQualityMarkup(editor, name);
         }
       }
-      // 第二阶段只按 IP 查询，不再切换 Mihomo 节点。
-      await Promise.all(queue.map(async (name) => {
-        const ip = editor.exitIps[name];
-        if (!ip) return;
-        try {
-          editor.ping0Results[name] = { state: "testing" };
-          updateNodePing0Markup(editor, name);
-          editor.ping0Results[name] = { state: "ok", ...(await testNodePing0Ip(ip)) };
-        } catch (error) {
-          editor.ping0Results[name] = { state: "error", error: error?.message || "检测失败" };
-        }
-        if (state.customEditor === editor) updateNodePing0Markup(editor, name);
-      }));
+      await Promise.all(checks);
     };
 
     const delayWorkers = Array.from(
       { length: Math.min(NODE_DELAY_CONCURRENCY, queue.length) },
       () => delayWorker(),
     );
-    await Promise.all([...delayWorkers, pingWorker()]);
+    await Promise.all([...delayWorkers, qualityWorker()]);
   }
 
   function customGroupModal() {
@@ -1804,7 +1708,7 @@
   function renderCustomGroupModal() {
     const editor = state.customEditor;
     if (!editor) return;
-    closePing0Panel();
+    closeQualityPanel();
     const modal = customGroupModal();
     const groupNames = proxyGroupOptions(editor.proxies);
     const candidates = filteredCandidateNames(editor);
@@ -1873,20 +1777,18 @@
             <div class="cpg-panel-head">
               <div class="cpg-panel-title">已选节点顺序</div>
               <span class="cpg-small-actions">
-                <button type="button" data-cpg-test-selected ${editor.selected.length ? "" : "disabled"}>测试已选（延迟 + Ping0）</button>
+                <button type="button" data-cpg-test-selected title="检测延迟、Google 地区和信誉评分" ${editor.selected.length ? "" : "disabled"}>测试已选</button>
                 <button type="button" data-cpg-sort-delay ${editor.selected.length ? "" : "disabled"}>按延迟排序</button>
-                <button type="button" data-cpg-ping0-clear>清除 Ping0 缓存</button>
-                ${editor.ping0CacheTip ? `<span class="cpg-ping0-tip">${escapeHtml(editor.ping0CacheTip)}</span>` : ""}
               </span>
             </div>
-            <div>${editor.selected.length} 个节点；检测后直接显示 AI 可用性，点击结果可查看完整 Ping0 详情；可拖拽或用上下按钮调整优先级</div>
+            <div>${editor.selected.length} 个节点；测试后显示 Google 地区和信誉评分，点击结果查看出口详情。可拖拽或用上下按钮调整优先级</div>
             <div class="cpg-list">
               ${editor.selected.map((name, index) => `
                 <div class="cpg-row cpg-selected-row" draggable="true" data-cpg-selected-index="${index}">
                   <span>${index + 1}</span>
                   <span class="cpg-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
                   ${nodeDelayMarkup(editor, name)}
-                  ${nodePing0Markup(editor, name)}
+                  ${nodeQualityMarkup(editor, name)}
                   <span class="cpg-small-actions">
                     <button type="button" data-cpg-move="${index}" data-direction="-1">上</button>
                     <button type="button" data-cpg-move="${index}" data-direction="1">下</button>
@@ -1939,14 +1841,13 @@
       url: editing?.url || DEFAULT_CUSTOM_GROUP_HEALTH_URL,
       interval: Math.max(60, Number.parseInt(editing?.interval, 10) || DEFAULT_CUSTOM_GROUP_HEALTH_INTERVAL),
       delayResults: {},
-      ping0Results: {},
-      exitIps: {},
+      qualityResults: Object.create(null),
+      exitResults: Object.create(null),
       filter: "",
       country: "",
       dragIndex: null,
     };
     renderCustomGroupModal();
-    loadCachedPing0Results(state.customEditor);
   }
 
   async function saveCustomGroupFromModal() {
@@ -2949,8 +2850,8 @@
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
       // 点面板和节点单元格以外的任何地方都收起详情面板
-      if (!target.closest("#cpg-ping0-panel") && !target.closest("[data-cpg-ping0-name]")) {
-        closePing0Panel();
+      if (!target.closest("#cpg-quality-panel") && !target.closest("[data-cpg-quality-name]")) {
+        closeQualityPanel();
       }
       const createButton = target.closest(`#${PROXY_HELPER_ID} [data-custom-create]`);
       if (createButton instanceof HTMLElement) {
@@ -2985,23 +2886,18 @@
         return;
       }
       // 详情面板挂在 body 上，这里的按钮选择器不限制在弹窗内
-      if (target.closest("[data-cpg-ping0-close]")) {
-        closePing0Panel();
+      if (target.closest("[data-cpg-quality-close]")) {
+        closeQualityPanel();
         return;
       }
-      const refreshPing0Button = target.closest("[data-cpg-ping0-refresh]");
-      if (refreshPing0Button instanceof HTMLElement && state.customEditor) {
-        await refreshNodePing0(state.customEditor, refreshPing0Button.dataset.cpgPing0Refresh || "");
+      const refreshQualityButton = target.closest("[data-cpg-quality-refresh]");
+      if (refreshQualityButton instanceof HTMLElement && state.customEditor) {
+        await refreshNodeQuality(state.customEditor, refreshQualityButton.dataset.cpgQualityRefresh || "");
         return;
       }
-      // 清的是后端按出口 IP 存的整份缓存，按钮在工具栏和详情面板里都有
-      if (target.closest("[data-cpg-ping0-clear]") && state.customEditor) {
-        await clearPing0Cache(state.customEditor);
-        return;
-      }
-      const ping0Cell = target.closest("#custom-proxy-group-modal [data-cpg-ping0-name]");
-      if (ping0Cell instanceof HTMLElement && state.customEditor) {
-        renderPing0Panel(state.customEditor, ping0Cell.dataset.cpgPing0Name || "", ping0Cell);
+      const qualityCell = target.closest("#custom-proxy-group-modal [data-cpg-quality-name]");
+      if (qualityCell instanceof HTMLElement && state.customEditor) {
+        renderQualityPanel(state.customEditor, qualityCell.dataset.cpgQualityName || "", qualityCell);
         return;
       }
       if (target.closest("#custom-proxy-group-modal [data-cpg-sort-delay]") && state.customEditor) {
@@ -3028,7 +2924,7 @@
     });
 
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") closePing0Panel();
+      if (event.key === "Escape") closeQualityPanel();
     });
 
     document.addEventListener("input", (event) => {

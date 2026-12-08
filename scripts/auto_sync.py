@@ -16,7 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 import urllib.error
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from email.message import Message
@@ -57,6 +57,9 @@ DEFAULT_SUBSTORE_BASE_URL = "http://127.0.0.1:3001/substore"
 DEFAULT_MIHOMO_PROXY_HOST = "127.0.0.1"
 DEFAULT_MIHOMO_PROXY_PORT = "7890"
 PING0_IP_URL = "https://ipv4.ping0.cc/"
+EXIT_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+GOOGLE_TERMS_URL = "https://policies.google.com/terms?hl=zh-CN"
+NET_COFFEE_LOOKUP_URL = "https://ip.net.coffee/api/ipv2/lookup"
 # 指定 IP 查询页。⚠️ 结尾不能带斜杠：实测 https://ping0.cc/ip/8.8.8.8/ 会被 Cloudflare
 # 打回 1357 字节的挑战页，而 https://ping0.cc/ip/8.8.8.8 返回的是 13 万字节的真实结果页。
 PING0_LOOKUP_URL = "https://ping0.cc/ip"
@@ -1443,10 +1446,16 @@ def probe_latency_via_proxy(target_url: str) -> dict[str, int | str | bool]:
     return {"url": target_url, "delay": delay, "ok": True}
 
 
-def http_get_via_mihomo_proxy(url: str, proxy_name: str, *, timeout: int) -> bytes:
+def http_get_via_mihomo_proxy(
+    url: str,
+    proxy_name: str,
+    *,
+    timeout: int,
+    verify_route: Callable[[str, int], None] | None = None,
+) -> bytes:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError("Ping0 检测只支持 HTTPS 地址")
+        raise ValueError("出口检测只支持 HTTPS 地址")
     if any(value in proxy_name for value in ("\r", "\n")):
         raise ValueError("节点名称包含非法字符")
 
@@ -1486,6 +1495,8 @@ def http_get_via_mihomo_proxy(url: str, proxy_name: str, *, timeout: int) -> byt
 
         secure_sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
         sock = secure_sock
+        if verify_route is not None:
+            verify_route(parsed.hostname, secure_sock.getsockname()[1])
         request = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {parsed.hostname}\r\n"
@@ -1499,12 +1510,12 @@ def http_get_via_mihomo_proxy(url: str, proxy_name: str, *, timeout: int) -> byt
         response.begin()
         body = response.read(4 * 1024 * 1024)
         if not 200 <= response.status < 300:
-            raise ValueError(f"Ping0 出口 IP 接口返回 HTTP {response.status}")
+            raise ValueError(f"出口检测接口返回 HTTP {response.status}")
         return body
     except (socket.timeout, TimeoutError) as exc:
-        raise ValueError("Ping0 节点检测超时") from exc
+        raise ValueError("出口检测超时") from exc
     except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
-        raise ValueError(f"Ping0 节点检测失败：{exc}") from exc
+        raise ValueError(f"出口检测失败：{exc}") from exc
     finally:
         sock.close()
 
@@ -1869,7 +1880,7 @@ def route_through_node(proxy_name: str):
                 for group, target in pending:
                     call(f"/proxies/{urllib.parse.quote(group, safe='')}", "PUT", {"name": target})
                 time.sleep(0.6)
-            yield
+            yield call
         finally:
             for group, original in reversed(restored):
                 if not original:
@@ -2113,6 +2124,116 @@ def probe_proxy_exit_ip(proxy_name: str, *, fresh: bool = False) -> dict[str, ob
         ip = _ping0_fetch_exit_ip(proxy_name)
     ping0_exit_ip_store(proxy_name, ip)
     return {"ip": ip}
+
+
+def google_terms_region(body: bytes) -> str:
+    html = body.decode("utf-8", errors="replace")
+    marker = re.search(
+        r"(?:国家\s*/\s*地区版本|Country version)\s*[:：]\s*</a>([^<]{1,120})</p>",
+        html,
+        re.IGNORECASE,
+    )
+    if marker is None:
+        raise ValueError("Google 条款页未返回地区")
+    region = " ".join(unescape(marker.group(1)).split())
+    if not region:
+        raise ValueError("Google 条款页的地区为空")
+    return region
+
+
+def probe_proxy_exit_trace(proxy_name: str) -> dict[str, object]:
+    google_region = ""
+    google_error = ""
+    fields: dict[str, str] = {}
+    with route_through_node(proxy_name) as controller:
+        def verify_route(host: str, port: int) -> None:
+            connections = controller("/connections").get("connections") or []
+            for connection in connections:
+                metadata = connection.get("metadata") or {}
+                if metadata.get("host") == host and str(metadata.get("sourcePort")) == str(port):
+                    if proxy_name in (connection.get("chains") or []):
+                        return
+                    break
+            raise ValueError("出口检测连接未经过选定节点")
+
+        try:
+            body = http_get_via_mihomo_proxy(
+                GOOGLE_TERMS_URL, proxy_name, timeout=8, verify_route=verify_route,
+            )
+            google_region = google_terms_region(body)
+        except (OSError, ValueError) as exc:
+            google_error = redact_sensitive(exc)
+        try:
+            body = http_get_via_mihomo_proxy(
+                EXIT_TRACE_URL, proxy_name, timeout=8, verify_route=verify_route,
+            )
+            fields = dict(
+                line.split("=", 1) for line in body.decode("utf-8", errors="replace").splitlines()
+                if "=" in line
+            )
+        except (OSError, ValueError) as exc:
+            if not google_region:
+                raise ValueError(f"出口 IP 和 Google 地区均未测得：{redact_sensitive(exc)}") from exc
+
+    try:
+        ip = str(ipaddress.ip_address(fields.get("ip", "").strip()))
+    except ValueError as exc:
+        if not google_region:
+            raise ValueError("出口 IP 和 Google 地区均未测得") from exc
+        ip = ""
+    country = fields.get("loc", "").strip()
+    return {
+        "ip": ip,
+        "country": country if re.fullmatch(r"[A-Z]{2}", country) else "",
+        "googleRegion": google_region,
+        "googleError": google_error,
+    }
+
+
+def lookup_net_coffee(ip: str) -> dict[str, object]:
+    try:
+        address = ipaddress.ip_address(ip.strip())
+    except ValueError as exc:
+        raise ValueError("出口 IP 无效") from exc
+    url = f"{NET_COFFEE_LOOKUP_URL}/{urllib.parse.quote(str(address), safe='')}"
+    proxy_url = build_mihomo_proxy_url(load_stack_env())
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.get(url, proxies={"https": proxy_url}, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError("Net.Coffee 返回了无效数据")
+    try:
+        reported_address = ipaddress.ip_address(str(payload.get("ip", "")))
+    except ValueError as exc:
+        raise ValueError("Net.Coffee 未返回有效 IP") from exc
+    if reported_address != address:
+        raise ValueError("Net.Coffee 返回的 IP 与查询结果不一致")
+
+    location = " · ".join(dict.fromkeys(
+        str(payload.get(field) or "").strip() for field in ("country", "region", "city")
+        if payload.get(field)
+    ))
+    types = (
+        ("is_mobile", "移动网络"),
+        ("is_datacenter", "数据中心"),
+        ("isResidential", "住宅"),
+    )
+    ip_type = next((label for field, label in types if payload.get(field) is True), "")
+    verdict = payload.get("ai_verdict") or {}
+    score = payload.get("trust_score")
+    return {
+        "ip": str(address),
+        "location": location,
+        "ipType": ip_type,
+        "proxyExit": payload.get("is_proxy") is True,
+        "asn": payload.get("asn"),
+        "asnName": payload.get("asOrganization"),
+        "rdns": payload.get("rdns"),
+        "trustScore": score if type(score) is int and 0 <= score <= 100 else None,
+        "rating": verdict.get("label") if isinstance(verdict, dict) else None,
+    }
 
 
 def probe_ping0_for_ip(ip: str, *, fresh: bool = False) -> dict[str, object]:
@@ -3514,11 +3635,29 @@ class SyncHandler(BaseHTTPRequestHandler):
                 proxy_name = (query.get("proxy") or [""])[0].strip()
                 if not proxy_name:
                     raise ValueError("proxy 不能为空")
-                self._send_json(200, {"status": "success", "data": probe_proxy_exit_ip(proxy_name)})
+                provider = (query.get("provider") or ["ping0"])[0]
+                if provider == "cloudflare":
+                    result = probe_proxy_exit_trace(proxy_name)
+                elif provider == "ping0":
+                    result = probe_proxy_exit_ip(proxy_name)
+                else:
+                    raise ValueError("不支持的出口检测源")
+                self._send_json(200, {"status": "success", "data": result})
             except ValueError as exc:
                 self._send_json(400, {"status": "error", "message": str(exc)})
             except Exception as exc:  # noqa: BLE001
                 self._send_json(500, {"status": "error", "message": str(exc)})
+            return
+
+        if parsed.path == "/proxy-net-coffee":
+            try:
+                query = urllib.parse.parse_qs(parsed.query)
+                ip = (query.get("ip") or [""])[0]
+                self._send_json(200, {"status": "success", "data": lookup_net_coffee(ip)})
+            except ValueError as exc:
+                self._send_json(400, {"status": "error", "message": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"status": "error", "message": redact_sensitive(exc)})
             return
 
         if parsed.path == "/proxy-ping0-ip":
