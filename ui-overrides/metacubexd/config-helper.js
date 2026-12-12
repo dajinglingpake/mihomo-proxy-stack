@@ -1019,9 +1019,16 @@
           grid-column: auto;
         }
       }
-      @media (max-width: 760px) {
+      @media (max-width: 1023px) {
+        /* 由订阅页统一滚动，避免网格和弹性布局把列表压到零高度。 */
         #${PAGE_ID} {
+          display: block;
           padding: 8px 8px calc(84px + env(safe-area-inset-bottom));
+          overscroll-behavior-y: contain;
+          -webkit-overflow-scrolling: touch;
+        }
+        #${MOBILE_OPEN_ID} {
+          display: inline-flex;
         }
         #${PAGE_ID} .cfg-topbar {
           align-items: flex-start;
@@ -1065,7 +1072,7 @@
           min-height: 44px;
         }
         #${PAGE_ID} .cfg-table-wrap {
-          overflow-x: hidden;
+          overflow: visible;
           max-height: none;
           min-height: 0;
           margin-right: 8px;
@@ -1136,6 +1143,8 @@
           padding-right: 8px;
           padding-left: 8px;
         }
+      }
+      @media (max-width: 760px) {
         #${PROXY_HELPER_ID} {
           margin-bottom: 8px;
           padding: 9px;
@@ -1231,11 +1240,6 @@
         }
         #custom-proxy-group-modal .cpg-panel-head .cpg-small-actions {
           justify-content: flex-start;
-        }
-      }
-      @media (max-width: 1023px) {
-        #${MOBILE_OPEN_ID} {
-          display: inline-flex;
         }
       }
     `;
@@ -2207,6 +2211,8 @@
     const nextOpen = page.dataset.open !== "true";
     setOpen(nextOpen);
     if (nextOpen) {
+      // 复用面板原生开关，关闭移动端侧栏和拦截触摸的遮罩。
+      document.querySelector("#main-drawer:checked")?.click();
       refresh().catch((error) => {
         setNotice(error.message || "加载配置失败", true);
       });
