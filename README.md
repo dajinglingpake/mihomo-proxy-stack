@@ -164,9 +164,12 @@ PING0_HEADLESS="0"                   # 有头模式，headless 几乎必被 Clou
 ```
 
 
-构建浏览器镜像需要下载约 300MB 的 Chromium，国内直连几乎必挂在 playwright 的 30s 超时上。
-镜像里已经做了三级兜底：**代理优先 → npmmirror 镜像源 → 官方源**，代理失败还会退到直连重试一轮。
-只要构建日志最后出现 `浏览器安装完成` 就成功了。
+构建 `ping0-browser` 时，系统依赖、Python 包、Playwright 系统依赖和 Chromium 分别重试。
+每个源先走已配置的代理，失败后直连，再换下一个源。未配置代理时直接尝试直连。重复的源只试一轮。
+
+- Debian 使用自定义源、中科大、阿里云、Debian 官方 HTTPS 源，单次网络超时为 15 秒。
+- Python 包先用 Compose 指定的源（默认阿里云，可用 `PIP_INDEX_URL` 覆盖），再试 PyPI 官方源和清华源。
+- Chromium 使用自定义源、npmmirror、官方源。只下载项目使用的完整 Chromium。
 
 在 `.env` 里写一次即可（只在 build 阶段生效，不会注入容器运行时）：
 
@@ -179,7 +182,9 @@ DEBIAN_MIRROR=https://mirrors.cloud.tencent.com                        # 可选�
 ```
 
 `DEBIAN_MIRROR` 需同时提供 `/debian` 和 `/debian-security` 路径。
-构建代理必须使用容器可访问的地址；容器中的 `127.0.0.1` 不指向宿主机。
+Linux 默认桥接网络下，构建脚本会把 `http://127.0.0.1:7890` 这类回环代理地址改为构建容器的默认网关，端口保持不变。
+宿主机代理需能从该网关访问。若代理仅监听宿主机回环地址，脚本会在连接失败后尝试直连。
+可用 `docker compose --progress plain build ping0-browser` 单独验证构建，无需重启服务。
 切换 pip 或 Chromium 下载源会复用已构建的系统依赖层。
 
 ```

@@ -9,3 +9,5 @@
 !vendor/
 !vendor/metacubexd/
 !vendor/metacubexd/**
+
+!scripts/build-ping0.sh
