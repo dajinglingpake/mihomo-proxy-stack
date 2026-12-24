@@ -48,7 +48,7 @@
 
   function findCandidateInputs() {
     return Array.from(document.querySelectorAll("input, textarea")).filter(
-      (el) => isVisible(el) && !el.disabled && !el.readOnly
+      (el) => !el.closest("#" + PANEL_ID) && isVisible(el) && !el.disabled && !el.readOnly
     );
   }
 
@@ -102,7 +102,7 @@
     if (!derivedName) return;
 
     const currentName = (nameInput.value || "").trim();
-    if (!currentName || nameInput.dataset.autofilled === "true") {
+    if (currentName !== derivedName && (!currentName || nameInput.dataset.autofilled === "true")) {
       setNativeValue(nameInput, derivedName);
       nameInput.dataset.autofilled = "true";
     }
@@ -110,7 +110,7 @@
     const displayNameInput = findDisplayNameInput(inputs);
     if (displayNameInput) {
       const currentDisplay = (displayNameInput.value || "").trim();
-      if (!currentDisplay || displayNameInput.dataset.autofilled === "true") {
+      if (currentDisplay !== derivedName && (!currentDisplay || displayNameInput.dataset.autofilled === "true")) {
         setNativeValue(displayNameInput, derivedName);
         displayNameInput.dataset.autofilled = "true";
       }
@@ -261,7 +261,10 @@
     const select = panel.querySelector("[data-role='source-select']");
     const value = select ? select.value : "";
     if (!value) return null;
-    const [kind, name] = value.split("::");
+    const split = value.indexOf("::");
+    if (split < 1) return null;
+    const kind = value.slice(0, split);
+    const name = value.slice(split + 2);
     if (!kind || !name) return null;
     return { kind, name };
   }
@@ -291,15 +294,18 @@
       }
       select.appendChild(option);
     });
-    switchButton.disabled = false;
+    switchButton.disabled = panel.dataset.busy === "true";
   }
 
-  async function refreshPanel(panel, statusMessage) {
+  async function refreshPanel(panel, statusMessage, followActive = false) {
     const [sources, status] = await Promise.all([api("/sources"), api("/status")]);
     const selectedKind = status.config.sourceKind || "sub";
     const selectedName = status.config.sourceName || "";
     const selectedValue = selectedName ? `${selectedKind}::${selectedName}` : "";
-    renderSourceOptions(panel, sources, selectedValue);
+    const previous = panel.querySelector("[data-role='source-select']").value;
+    const present = [...(sources.subs || []), ...(sources.collections || [])]
+      .some((item) => item.kind + "::" + item.name === previous);
+    renderSourceOptions(panel, sources, !followActive && present ? previous : selectedValue);
     const current = panel.querySelector("[data-role='current']");
     if (current) {
       current.textContent = status.config.sourceUrl || "当前未绑定配置";
@@ -309,72 +315,50 @@
     }
   }
 
-  async function handleImport(panel) {
-    const input = panel.querySelector("[data-role='url']");
-    const button = panel.querySelector("[data-role='import']");
-    const url = normalizeUrl(input ? input.value : "");
-    if (!url) {
-      setNotice(panel, "请先输入有效的订阅链接", true);
-      return;
-    }
-
-    button.disabled = true;
-    setNotice(panel, "正在下载并应用订阅...", false);
+  async function runPanelAction(panel, path, payload) {
+    if (panel.dataset.busy === "true") return;
+    panel.dataset.busy = "true";
+    const controls = panel.querySelectorAll("button, select, input");
+    controls.forEach((control) => { control.disabled = true; });
+    let applied = false;
     try {
-      const result = await api("/source-url", {
-        method: "POST",
-        body: JSON.stringify({ url }),
-      });
-      await api("/sync", {
-        method: "POST",
-        body: "{}",
-      });
-      await refreshPanel(panel, `已应用远程订阅: ${result.display_name || result.name}`);
+      let message = "状态已刷新";
+      if (path) {
+        setNotice(panel, "正在应用订阅…", false);
+        const result = await api(path, { method: "POST", body: JSON.stringify(payload) });
+        applied = true;
+        message = result.sync.message;
+      }
+      await refreshPanel(panel, message, applied);
     } catch (error) {
-      setNotice(panel, error.message || "下载失败", true);
+      setNotice(panel, (applied ? "已应用，刷新失败。" : "") + error.message, true);
     } finally {
-      button.disabled = false;
+      panel.dataset.busy = "false";
+      controls.forEach((control) => { control.disabled = false; });
+      panel.querySelector("[data-role='switch']").disabled = !readSelectedSource(panel);
     }
   }
 
-  async function handleSwitch(panel) {
-    const button = panel.querySelector("[data-role='switch']");
-    const selected = readSelectedSource(panel);
-    if (!selected) {
-      setNotice(panel, "当前没有可切换的配置", true);
-      return;
-    }
+  function handleImport(panel) {
+    const url = normalizeUrl(panel.querySelector("[data-role='url']").value);
+    if (!url) return setNotice(panel, "请先输入有效的订阅链接", true);
+    return runPanelAction(panel, "/source-url-apply", { url });
+  }
 
-    button.disabled = true;
-    setNotice(panel, "正在切换配置...", false);
-    try {
-      await api("/source", {
-        method: "POST",
-        body: JSON.stringify({
-          mode: "substore",
-          kind: selected.kind,
-          name: selected.name,
-        }),
-      });
-      await api("/sync", {
-        method: "POST",
-        body: "{}",
-      });
-      await refreshPanel(panel, `已切换到: ${selected.name}`);
-    } catch (error) {
-      setNotice(panel, error.message || "切换失败", true);
-    } finally {
-      button.disabled = false;
-    }
+  function handleSwitch(panel) {
+    const selected = readSelectedSource(panel);
+    if (!selected) return setNotice(panel, "当前没有可切换的配置", true);
+    return runPanelAction(panel, "/source-switch", selected);
   }
 
   async function ensureQuickPanel() {
     const hidden = !isSubManagementPage();
     let panel = document.getElementById(PANEL_ID);
     if (panel) {
-      panel.dataset.hidden = hidden ? "true" : "false";
+      if (panel.dataset.hidden === String(hidden)) return;
+      panel.dataset.hidden = String(hidden);
       if (!hidden) {
-        await refreshPanel(panel);
+        await runPanelAction(panel);
       }
       return;
     }
@@ -383,6 +367,7 @@
     ensurePanelStyle();
     panel = document.createElement("section");
     panel.id = PANEL_ID;
+    panel.dataset.hidden = "false";
     panel.innerHTML = `
       <div class="ssh-title">快速导入</div>
       <p class="ssh-meta">在订阅管理里直接输入订阅地址，下载后立即生成并切换配置，不再跳到其他页面处理。</p>
@@ -417,12 +402,10 @@
       handleSwitch(panel);
     });
     panel.querySelector("[data-role='refresh']").addEventListener("click", () => {
-      refreshPanel(panel, "状态已刷新").catch((error) => {
-        setNotice(panel, error.message || "刷新失败", true);
-      });
+      runPanelAction(panel);
     });
 
-    await refreshPanel(panel);
+    await runPanelAction(panel);
   }
 
   document.addEventListener(
@@ -446,7 +429,9 @@
     true
   );
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver((records) => {
+    const panel = document.getElementById(PANEL_ID);
+    if (panel && records.every((record) => panel.contains(record.target))) return;
     window.requestAnimationFrame(autoFillNames);
     window.requestAnimationFrame(() => {
       ensureQuickPanel().catch(() => {});
@@ -457,6 +442,7 @@
     childList: true,
     subtree: true,
     attributes: true,
+    attributeFilter: ["class", "style", "hidden"],
   });
 
   window.addEventListener("popstate", () => {

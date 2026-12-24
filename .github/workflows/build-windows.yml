@@ -31,8 +31,9 @@ jobs:
 
       - name: Run Python unit tests
         run: |
-          python3 -m pip install --no-cache-dir requests==2.34.2
+          python3 -m pip install --no-cache-dir requests==2.34.2 PyYAML==6.0.3
           python3 -m unittest discover -s tests -v
+          node --test tests/*.test.js
 
       - name: Validate Docker Compose config
         run: docker compose config >/dev/null

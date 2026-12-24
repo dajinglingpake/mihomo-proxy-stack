@@ -43,6 +43,9 @@
 
   const state = {
     currentPage: 0,
+    saving: false,
+    refreshVersion: 0,
+    reloadOnClose: false,
     flows: {},
     sources: [],
     status: null,
@@ -1353,7 +1356,7 @@
           <button type="button" data-custom-create data-source="${escapeHtml(sourceGroup)}" ${sourceGroup ? "" : "disabled"}>创建策略组</button>
           ${customGroups.map((customGroup) => `
             <span class="pmh-chip">
-              <span title="${escapeHtml(customGroup.name)}">${escapeHtml(customGroup.name)}</span>
+              <span title="${escapeHtml(customGroup.name)}">${escapeHtml(customGroup.name)}${proxies[customGroup.name] ? "" : "（当前未生效）"}</span>
               <button type="button" data-custom-edit="${escapeHtml(customGroup.name)}">编辑</button>
               <button type="button" data-custom-delete="${escapeHtml(customGroup.name)}">删除</button>
             </span>
@@ -2154,15 +2157,13 @@
     progress.title = tooltipLines.join("\n");
   }
 
-  function startSyncProgressPolling(options = {}) {
+  function startSyncProgressPolling(requestId) {
     if (state.syncProgressTimer) {
       window.clearTimeout(state.syncProgressTimer);
       state.syncProgressTimer = null;
     }
     const token = {};
     state.syncProgressToken = token;
-    const baselineSyncId = options.baselineSyncId || null;
-    let observedNewSync = !options.waitForNewSync;
     let active = true;
     const isCurrent = () => active && state.syncProgressToken === token;
     const poll = async () => {
@@ -2170,14 +2171,7 @@
       try {
         const status = await api("/status");
         if (!isCurrent()) return;
-        state.status = status;
-        const sync = status.sync || {};
-        if (!observedNewSync) {
-          const syncChanged = Boolean(sync.sync_id && sync.sync_id !== baselineSyncId);
-          const runningWithoutBaseline = !baselineSyncId && sync.last_status === "running";
-          if (!syncChanged && !runningWithoutBaseline) return;
-          observedNewSync = true;
-        }
+        if (status.sync?.request_id !== requestId) return;
         renderSyncProgress(status.sync, true);
       } catch (error) {
         if (isCurrent()) console.warn("failed to poll sync progress", error);
@@ -2203,6 +2197,10 @@
     if (!page) return;
     page.dataset.open = nextOpen ? "true" : "false";
     syncNavButtonState();
+    if (!nextOpen && state.reloadOnClose) {
+      state.reloadOnClose = false;
+      window.setTimeout(() => window.location.reload(), 0);
+    }
   }
 
   function toggleConfigPage() {
@@ -2390,9 +2388,9 @@
             <td data-label="状态">${current ? `<span class="cfg-tag">${escapeHtml(statusLabel)}</span>` : '<span class="cfg-tag idle">未启用</span>'}</td>
             <td data-label="操作">
               <div class="cfg-row-actions">
-                <button class="cfg-btn secondary" type="button" data-role="use-item" data-kind="${escapeHtml(item.kind)}" data-name="${escapeHtml(item.name)}" ${current ? "disabled" : ""}>${escapeHtml(useLabel)}</button>
-                <button class="cfg-btn" type="button" data-role="update-item" data-kind="${escapeHtml(item.kind)}" data-name="${escapeHtml(item.name)}">更新</button>
-                <button class="cfg-btn danger" type="button" data-role="delete-item" data-kind="${escapeHtml(item.kind)}" data-name="${escapeHtml(item.name)}">删除</button>
+                <button class="cfg-btn secondary" type="button" data-role="use-item" data-kind="${escapeHtml(item.kind)}" data-name="${escapeHtml(item.name)}" ${current || state.saving ? "disabled" : ""}>${escapeHtml(useLabel)}</button>
+                <button class="cfg-btn" type="button" data-role="update-item" ${state.saving ? "disabled" : ""} data-kind="${escapeHtml(item.kind)}" data-name="${escapeHtml(item.name)}">更新</button>
+                <button class="cfg-btn danger" type="button" data-role="delete-item" ${state.saving ? "disabled" : ""} data-kind="${escapeHtml(item.kind)}" data-name="${escapeHtml(item.name)}">删除</button>
               </div>
             </td>
           </tr>
@@ -2402,7 +2400,9 @@
   }
 
   async function refresh(statusMessage) {
+    const version = ++state.refreshVersion;
     const [status, sources, flowCache] = await Promise.all([api("/status"), api("/sources"), api("/flow-cache")]);
+    if (version !== state.refreshVersion) return;
     state.status = status;
     state.sources = [...(sources.subs || []), ...(sources.collections || [])];
     state.flows = flowCache || {};
@@ -2418,139 +2418,79 @@
     renderSyncProgress(status.sync);
     renderTable();
 
-    if (statusMessage) {
+    if (status.sync?.last_status === "error") {
+      setNotice(status.sync.last_error || "同步失败", true);
+    } else if (statusMessage) {
       setNotice(statusMessage, false);
     }
   }
 
-  async function importByUrl() {
-    const input = document.querySelector(`#${PAGE_ID} [data-role="url"]`);
-    const button = document.querySelector(`#${PAGE_ID} [data-role="import"]`);
-    const url = (input && input.value ? input.value : "").trim();
+  async function sourceAction(path, payload, label) {
+    if (state.saving) return;
+    state.saving = true;
+    ++state.refreshVersion;
+    const page = document.getElementById(PAGE_ID);
+    const buttons = page.querySelectorAll('[data-role="import"], [data-role="refresh"], [data-role="use-item"], [data-role="update-item"], [data-role="delete-item"]');
+    buttons.forEach((button) => { button.disabled = true; });
+    const requestId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+    const deleting = path === "/source-delete";
+    setNotice(label + "中…", false);
+    if (!deleting) renderSyncProgress({ last_status: "running", operation_label: label }, true);
+    const stopPolling = deleting ? () => {} : startSyncProgressPolling(requestId);
+    let completed = false;
+    try {
+      const result = await api(path, {
+        method: "POST",
+        body: JSON.stringify({ ...payload, requestId }),
+      });
+      completed = true;
+      stopPolling();
+      const applied = !deleting && (result.sync?.applied === true || result.applied === true);
+      if (path === "/source-url-apply") state.currentPage = 0;
+      const message = deleting
+        ? (result.active_cleared === true ? "已删除并解除当前订阅绑定" : "已删除订阅")
+        : result.sync?.message || result.message || label + "完成";
+      if (applied) {
+        // MetaCubeXD owns its own store. Remount it when leaving the overlay.
+        state.reloadOnClose = true;
+        state.proxyGroups = null;
+        if (page.dataset.open !== "true") window.location.reload();
+      }
+      await refresh(message);
+      if (applied) await loadCustomGroupEditorData();
+    } catch (error) {
+      stopPolling();
+      if (!completed) {
+        try { await refresh(); } catch (_) { /* Preserve the original failure. */ }
+      }
+      setNotice((completed ? "操作已完成，刷新失败，请刷新页面。" : "") + error.message, true);
+    } finally {
+      stopPolling();
+      state.saving = false;
+      buttons.forEach((button) => { button.disabled = false; });
+      renderTable();
+    }
+  }
+
+  function importByUrl() {
+    const url = document.getElementById("cfg-url-input").value.trim();
     if (!/^https?:\/\//i.test(url)) {
       setNotice("请先输入有效的订阅链接", true);
       return;
     }
-    button.disabled = true;
-    setNotice("", false);
-    renderSyncProgress(
-      {
-        last_status: "running",
-        operation_label: "下载并应用",
-        current_stage_index: 0,
-        current_stage_total: SYNC_STEPS.length,
-        stage_labels: SYNC_STEPS.map(([code, label]) => ({ code, label })),
-      },
-      true,
-    );
-    const stopPolling = startSyncProgressPolling({
-      baselineSyncId: state.status?.sync?.sync_id || null,
-      waitForNewSync: true,
-    });
-    try {
-      const result = await api("/source-url-apply", {
-        method: "POST",
-        body: JSON.stringify({ url }),
-      });
-      stopPolling();
-      state.currentPage = 0;
-      await refresh(result?.sync?.message || "订阅已下载并应用");
-    } catch (error) {
-      setNotice(error.message || "下载失败", true);
-    } finally {
-      stopPolling();
-      button.disabled = false;
-    }
+    return sourceAction("/source-url-apply", { url }, "下载并应用");
   }
 
-  async function switchSource(kind, name) {
-    setNotice("", false);
-    renderSyncProgress(
-      {
-        last_status: "running",
-        current_stage: "prepare",
-        current_stage_label: "读取本地配置",
-        current_stage_index: 1,
-        current_stage_total: SYNC_STEPS.length,
-        current_stage_started_at: Date.now() / 1000,
-        stage_history: [],
-      },
-      true,
-    );
-    const stopPolling = startSyncProgressPolling({
-      baselineSyncId: state.status?.sync?.sync_id || null,
-      waitForNewSync: true,
-    });
-    try {
-      await api("/source-switch", {
-        method: "POST",
-        body: JSON.stringify({
-          kind,
-          name,
-        }),
-      });
-      stopPolling();
-      await refresh();
-    } catch (error) {
-      setNotice(error.message || "切换失败", true);
-    } finally {
-      stopPolling();
-    }
+  function switchSource(kind, name) {
+    return sourceAction("/source-switch", { kind, name }, "切换订阅");
   }
 
-  async function updateSource(kind, name) {
-    const button = document.querySelector(
-      `#${PAGE_ID} [data-role="update-item"][data-kind="${CSS.escape(kind)}"][data-name="${CSS.escape(name)}"]`,
-    );
-    const isCurrent = activeValue() === `${kind}::${name}`;
-    const updateSteps = isCurrent ? ACTIVE_UPDATE_PROGRESS_STEPS : SNAPSHOT_UPDATE_PROGRESS_STEPS;
-    if (button) button.disabled = true;
-    setNotice("", false);
-    renderSyncProgress(
-      {
-        last_status: "running",
-        operation_label: "更新订阅",
-        progress_profile: isCurrent ? "active-update" : "snapshot-update",
-        current_stage: "prepare",
-        current_stage_label: updateSteps[0][1],
-        current_stage_index: 1,
-        current_stage_total: updateSteps.length,
-        current_stage_started_at: Date.now() / 1000,
-        stage_history: [],
-        stage_labels: updateSteps.map(([code, label]) => ({ code, label })),
-      },
-      true,
-    );
-    const stopPolling = startSyncProgressPolling({
-      baselineSyncId: state.status?.sync?.sync_id || null,
-      waitForNewSync: true,
-    });
-    try {
-      const result = await api("/source-update", {
-        method: "POST",
-        body: JSON.stringify({ kind, name }),
-      });
-      stopPolling();
-      await refresh(result?.message || "订阅更新完成");
-    } catch (error) {
-      setNotice(error.message || "更新失败", true);
-    } finally {
-      stopPolling();
-      if (button) button.disabled = false;
-    }
+  function updateSource(kind, name) {
+    return sourceAction("/source-update", { kind, name }, "更新订阅");
   }
 
-  async function deleteSource(kind, name) {
-    setNotice(`正在删除配置: ${name}`, false);
-    try {
-      const result = await api("/source-delete", {
-        method: "POST",
-        body: JSON.stringify({ kind, name }),
-      });
-      await refresh(result.active_cleared ? `已删除 ${name}，当前激活配置已清空` : `已删除 ${name}`);
-    } catch (error) {
-      setNotice(error.message || "删除失败", true);
-    }
+  function deleteSource(kind, name) {
+    return sourceAction("/source-delete", { kind, name }, "删除订阅");
   }
 
   function ensureNavButton() {
@@ -2790,6 +2730,7 @@
           <div class="cfg-list-head">
             <div class="cfg-list-title">订阅列表</div>
             <div class="cfg-head-actions">
+              <button class="cfg-btn" data-role="refresh" type="button">刷新列表</button>
               <button class="cfg-btn" data-role="prev-page" type="button">上一页</button>
               <div class="cfg-page-indicator" data-role="page-indicator">0 / 0</div>
               <button class="cfg-btn" data-role="next-page" type="button">下一页</button>
@@ -2819,6 +2760,9 @@
     scheduleEnsureMounted(page);
     initializeDeviceAccess(page);
     page.querySelector('[data-role="import"]').addEventListener("click", importByUrl);
+    page.querySelector('[data-role="refresh"]').addEventListener("click", () => {
+      if (!state.saving) refresh("列表已刷新").catch((error) => setNotice(error.message, true));
+    });
     page.querySelector('[data-role="prev-page"]').addEventListener("click", () => {
       if (state.currentPage > 0) {
         state.currentPage -= 1;

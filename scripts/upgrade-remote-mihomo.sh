@@ -133,9 +133,18 @@ sync_project() {
     --exclude './.ping0-cache.json.tmp' \
     --exclude './.ping0-exit-cache.json' \
     --exclude './.ping0-exit-cache.json.tmp' \
+    --exclude './.env' \
+    --exclude './.Trash-*' \
+    --exclude './config/generated.yaml' \
+    --exclude './config/cache.db' \
+    --exclude './config/stack.env' \
+    --exclude './config/*.tmp' \
+    --exclude './config/providers' \
+    --exclude './config/rules' \
+    --exclude './logs' \
+    --exclude '*/__pycache__' \
     --exclude './config/*.local.*' \
-    --exclude './sub-store-data/*.json' \
-    --exclude './sub-store-data/rendered-config-cache' \
+    --exclude './sub-store-data/*' \
     --exclude './scripts/upgrade-remote-mihomo.local.env' \
     -C "$ROOT" \
     -cf - . | ssh_remote "tar -C $(shell_quote "$REMOTE_DIR") -xmf -"
@@ -145,7 +154,7 @@ sync_panel_files() {
   local archive archive_arg status=0
   archive="$(ssh_remote 'mktemp /tmp/mihomo-panel.XXXXXX')"
   archive_arg="$(shell_quote "$archive")"
-  local files=(ui-overrides/metacubexd/config-helper.js scripts/auto_sync.py)
+  local files=(ui-overrides/metacubexd/{config-helper,substore-helper}.js portal/substore-helper.js scripts/auto_sync.py Dockerfile.mihomo-sync nginx/default.conf)
 
   if tar -C "$ROOT" -cf - "${files[@]}" | ssh_remote "cat > $archive_arg"; then
     sudo_remote "cd $(shell_quote "$REMOTE_DIR") &&
@@ -180,6 +189,7 @@ upgrade_panel() {
     --build-arg $(shell_quote "CONFIG_HELPER_CACHE_BUST=$CONFIG_HELPER_CACHE_BUST") \
     -t $(shell_quote "$METACUBEXD_IMAGE") ."
   echo "[panel 3/3] Updating the panel and detection service..."
+  compose_remote "build mihomo-sync"
   compose_remote "up -d --no-deps --force-recreate --no-build metacubexd mihomo-sync"
   wait_for_panel
 }

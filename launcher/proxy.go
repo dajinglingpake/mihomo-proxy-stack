@@ -155,13 +155,6 @@ func newPanelHandler(cfg *Config) (http.Handler, error) {
 		return nil, err
 	}
 
-	helperClient := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			Proxy: nil,
-		},
-	}
-
 	staticRoot := filepath.Clean(cfg.UIDir)
 	fileServer := http.FileServer(http.Dir(staticRoot))
 
@@ -211,24 +204,6 @@ func newPanelHandler(cfg *Config) (http.Handler, error) {
 			http.Redirect(w, r, "/", http.StatusFound)
 			return
 		case p == "/substore-helper.js":
-			resp, err := helperClient.Get(substoreURL + "/substore-helper.js")
-			if err == nil {
-				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusNotFound && resp.StatusCode < 500 {
-					for k, vals := range resp.Header {
-						if strings.EqualFold(k, "Content-Length") {
-							continue
-						}
-						for _, v := range vals {
-							w.Header().Add(k, v)
-						}
-					}
-					w.Header().Set("Cache-Control", "no-store")
-					w.WriteHeader(resp.StatusCode)
-					_, _ = io.Copy(w, resp.Body)
-					return
-				}
-			}
 			serveLocalHelper(w, r)
 			return
 		case p == "/backend" || strings.HasPrefix(p, "/backend/"):

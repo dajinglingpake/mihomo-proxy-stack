@@ -85,7 +85,7 @@ func TestPanelHandlerRoutesAndRewrites(t *testing.T) {
 	substoreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/substore-helper.js":
-			http.NotFound(w, r)
+			_, _ = w.Write([]byte("<html>Sub-Store SPA fallback</html>"))
 		case "/":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(`<html><head><link href="/favicon.svg"><script async type="module" crossorigin src="/index.js"></script></head></html>`))
@@ -176,14 +176,14 @@ func TestPanelHandlerRoutesAndRewrites(t *testing.T) {
 		t.Fatalf("expected flow path /substore-flow/demo, got %q", gotSyncPath)
 	}
 
-	// 6. /substore-helper.js falls back to local UI file on 404
+	// 6. /substore-helper.js must serve local JavaScript even if Sub-Store returns 200 HTML
 	resp, err = http.Get(panelSrv.URL + "/substore-helper.js")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(body), "local-helper") {
+	if !strings.Contains(string(body), "local-helper") || !strings.Contains(resp.Header.Get("Content-Type"), "javascript") {
 		t.Fatalf("expected local substore-helper.js fallback, got %q", string(body))
 	}
 

@@ -94,9 +94,8 @@ download_if_missing "$NODE_ZIP" \
   "https://nodejs.org/dist/v${NODE_WIN_VERSION}/node-v${NODE_WIN_VERSION}-win-x64.zip" \
   "https://npmmirror.com/mirrors/node/v${NODE_WIN_VERSION}/node-v${NODE_WIN_VERSION}-win-x64.zip"
 
-if [ ! -d "$WHEELS_DIR" ] || [ -z "$(ls -A "$WHEELS_DIR" 2>/dev/null || true)" ]; then
+if ! compgen -G "$WHEELS_DIR/requests-*.whl" >/dev/null || ! compgen -G "$WHEELS_DIR/pyyaml-6.0.3-*.whl" >/dev/null; then
   echo "[download] Python wheels for win_amd64 (requests==${REQUESTS_VERSION}, tzdata==${TZDATA_VERSION})..."
-  rm -rf "$WHEELS_DIR"
   mkdir -p "$WHEELS_DIR"
   python3 -m pip download \
     --dest "$WHEELS_DIR" \
@@ -106,7 +105,7 @@ if [ ! -d "$WHEELS_DIR" ] || [ -z "$(ls -A "$WHEELS_DIR" 2>/dev/null || true)" ]
     --implementation cp \
     --abi cp312 \
     "requests==${REQUESTS_VERSION}" \
-    "tzdata==${TZDATA_VERSION}"
+    "tzdata==${TZDATA_VERSION}" PyYAML==6.0.3
 fi
 
 echo "[3/7] Preparing clean staging directory..."

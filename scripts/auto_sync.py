@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import http.client
 import ipaddress
@@ -11,16 +10,18 @@ import os
 import re
 import socket
 import ssl
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-import urllib.error
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from email.utils import collapse_rfc2231_value
+from graphlib import CycleError, TopologicalSorter
 from html import unescape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,15 +29,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
+import yaml
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = BASE_DIR / "config"
 SUBSTORE_DATA_DIR = BASE_DIR / "sub-store-data"
-SUBSTORE_RUNTIME_DATA_FILE = SUBSTORE_DATA_DIR / "sub-store.json"
-SUBSTORE_LOCAL_DATA_FILE = SUBSTORE_DATA_DIR / "sub-store.local.json"
-SUBSTORE_ROOT_DATA_FILE = SUBSTORE_DATA_DIR / "root.local.json"
-SUBSTORE_ROOT_FALLBACK_FILE = SUBSTORE_DATA_DIR / "root.json"
 SUBSTORE_FLOW_CACHE_FILE = SUBSTORE_DATA_DIR / "flow-cache.local.json"
 RENDERED_CONFIG_CACHE_DIR = SUBSTORE_DATA_DIR / "rendered-config-cache"
 STACK_ENV_FILE = CONFIG_DIR / "stack.env"
@@ -109,31 +107,6 @@ try:
     LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 except ZoneInfoNotFoundError:
     LOCAL_TIMEZONE = timezone(timedelta(hours=8))
-ACTIVE_UPDATE_STAGES = [
-    ("prepare", "读取当前订阅"),
-    ("subscription", "下载最新订阅"),
-    ("render", "处理当前配置"),
-    ("write-config", "更新运行配置"),
-    ("geoip", "检查 GeoIP 数据"),
-    ("mmdb", "检查 MMDB 数据"),
-    ("geosite", "检查 GeoSite 数据"),
-    ("cache", "保存当前快照"),
-    ("reload", "应用到 Mihomo"),
-    ("metadata", "更新当前状态"),
-]
-UPDATE_SNAPSHOT_STAGES = [
-    ("prepare", "读取订阅信息"),
-    ("subscription", "下载订阅"),
-    ("render", "处理订阅配置"),
-    ("write-config", "保存列表快照"),
-    ("geoip", "保存链接快照"),
-    ("mmdb", "更新流量信息"),
-    ("geosite", "核对当前来源"),
-    ("cache", "保留当前配置"),
-    ("reload", "跳过配置应用"),
-    ("metadata", "完成订阅更新"),
-]
-
 STATE: dict[str, object] = {
     "last_sync_at": None,
     "last_status": "idle",
@@ -160,8 +133,6 @@ PING0_ROUTE_LOCK = threading.Lock()
 PING0_CACHE_LOCK = threading.Lock()
 SYNC_STAGE_TOTAL = 10
 CUSTOM_GROUP_TYPES = {"select", "url-test", "fallback"}
-CUSTOM_GROUP_BLOCK_START = "    # custom-proxy-group-overrides:start"
-CUSTOM_GROUP_BLOCK_END = "    # custom-proxy-group-overrides:end"
 DEFAULT_CUSTOM_GROUP_HEALTH_URL = "https://chatgpt.com/cdn-cgi/trace"
 DEFAULT_CUSTOM_GROUP_HEALTH_INTERVAL = 60
 RESERVED_PROXY_GROUP_NAMES = {"GLOBAL", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE"}
@@ -189,12 +160,6 @@ def get_sync_operation_label(trigger: str) -> str:
         "api-update-active": "更新当前订阅",
         "scheduled": "自动同步",
     }.get(trigger, "同步订阅")
-
-
-def get_sync_stage_label(trigger: str, index: int, default: str) -> str:
-    if trigger == "api-update-active":
-        return ACTIVE_UPDATE_STAGES[index - 1][1]
-    return default
 
 
 def set_state(**kwargs: object) -> None:
@@ -290,67 +255,59 @@ def load_env_file(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        values[key.strip()] = value.strip().strip("'\"")
+        value = value.strip()
+        if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+            value = value[1:-1]
+        values[key.strip()] = value
     return values
 
 
-def save_env_file(path: Path, values: dict[str, str]) -> None:
-    existing = load_env_file(path)
-    merged = dict(existing)
-    merged.update(values)
-    lines = [f'{key}="{merged[key]}"' for key in sorted(merged.keys())]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
+    temp = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            if os.name == "posix" and path.exists():
+                previous = path.stat()
+                if os.geteuid() == 0:
+                    os.fchown(tmp.fileno(), previous.st_uid, previous.st_gid)
+                os.fchmod(tmp.fileno(), previous.st_mode & 0o777)
+            os.fsync(tmp.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def env_bytes(values: dict[str, str]) -> bytes:
+    merged = {**load_env_file(STACK_LOCAL_ENV_FILE), **values}
+    if any("\n" in v or "\r" in v for v in merged.values()):
+        raise ValueError("配置项不能包含换行")
+    return "".join(f'{k}="{v}"\n' for k, v in sorted(merged.items())).encode()
 
 
 def get_writable_env_file() -> Path:
-    return STACK_LOCAL_ENV_FILE if STACK_LOCAL_ENV_FILE.exists() else STACK_ENV_FILE
+    return STACK_LOCAL_ENV_FILE
 
 
 def load_stack_env() -> dict[str, str]:
     env = load_env_file(STACK_ENV_FILE)
-    env.update(load_env_file(STACK_LOCAL_ENV_FILE))
-    # 容器注入的环境变量要能覆盖文件，否则 docker-compose 里调的参数根本不生效。
+    local = load_env_file(STACK_LOCAL_ENV_FILE)
+    env.update(local)
+    # 面板提交的来源优先于旧进程环境。端口等部署参数仍由容器或启动器覆盖。
     # 只收已在文件里出现过的键和本项目前缀的键，避免把 PATH 之类无关变量混进来。
     for key, value in os.environ.items():
-        if key in env or key.startswith(("PING0_", "MIHOMO_", "CONTROLLER_", "SUBSTORE_", "SYNC_")):
+        if key in ("SUBSTORE_SOURCE_NAME", "SUBSTORE_SOURCE_KIND", "SUBSCRIPTION_URL") and key in local:
+            continue
+        if key == "SUBSCRIPTION_URL" or key in env or key.startswith(("PING0_", "MIHOMO_", "CONTROLLER_", "SUBSTORE_", "SYNC_")):
             env[key] = value
     return env
 
 
 def save_stack_env(values: dict[str, str]) -> None:
-    save_env_file(get_writable_env_file(), values)
-
-
-def ensure_generated_config_exists() -> None:
-    if GENERATED_CONFIG_FILE.exists() or not BASE_CONFIG_FILE.exists():
-        return
-    GENERATED_CONFIG_FILE.write_bytes(BASE_CONFIG_FILE.read_bytes())
-
-
-def load_substore_data() -> dict:
-    source_file = SUBSTORE_RUNTIME_DATA_FILE if SUBSTORE_RUNTIME_DATA_FILE.exists() else SUBSTORE_LOCAL_DATA_FILE
-    if not source_file.exists():
-        return {
-            "subs": [],
-            "collections": [],
-            "artifacts": [],
-            "rules": [],
-            "files": [],
-            "tokens": [],
-            "schemaVersion": "2.0",
-            "settings": {},
-            "archives": [],
-            "modules": [],
-        }
-    return json.loads(source_file.read_text(encoding="utf-8"))
-
-
-def save_substore_data(payload: dict) -> None:
-    SUBSTORE_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    SUBSTORE_RUNTIME_DATA_FILE.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write(get_writable_env_file(), env_bytes(values))
 
 
 def load_json_file(path: Path) -> dict:
@@ -358,55 +315,140 @@ def load_json_file(path: Path) -> dict:
         return {}
     return json.loads(path.read_text(encoding="utf-8"))
 
-def yaml_scalar(value: str) -> str:
-    return json.dumps(str(value), ensure_ascii=False)
 
-def names_in_section(text: str, section: str) -> set[str]:
-    match = re.search(rf"^{re.escape(section)}:\n((?:[ \t].*\n?)*)", text, flags=re.MULTILINE)
-    section_text = match.group(1) if match else ""
-    names: set[str] = set()
-    for match in re.finditer(r"-\s*(?:\{\s*)?name:\s*(?:'([^']+)'|\"([^\"]+)\"|([^,\n}]+))", section_text):
-        name = next((item for item in match.groups() if item), "").strip()
-        if name:
-            names.add(name)
-    return names
+class ConfigLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    """Keep names such as ON, NO and dates as strings, as in Mihomo."""
+
+    yaml_implicit_resolvers = {
+        key: [(tag, pattern) for tag, pattern in entries if not tag.endswith((":bool", ":timestamp"))]
+        for key, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key, _ in node.value:
+            if key.tag != "tag:yaml.org,2002:merge":
+                if key.value in seen:
+                    raise ValueError(f"YAML 第 {key.start_mark.line + 1} 行有重复键")
+                seen.add(key.value)
+        return super().construct_mapping(node, deep)
+
+
+ConfigLoader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|false)$", re.I), list("tTfF"))
+
+
+def parse_config(content: bytes | str) -> dict:
+    try:
+        doc = yaml.load(content, Loader=ConfigLoader)
+    except (yaml.YAMLError, TypeError, RecursionError) as exc:
+        raise ValueError("订阅 YAML 解析失败") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("订阅必须是 Clash/Mihomo YAML 配置")
+    return doc
+
+
+def dump_config(doc: dict) -> str:
+    return yaml.dump(doc, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper),
+                     allow_unicode=True, sort_keys=False, width=1000000)
+
+
+def validate_config(doc: dict, *, nodes_only: bool = False) -> None:
+    proxies = doc.get("proxies", [])
+    providers = doc.get("proxy-providers", {})
+    if not isinstance(proxies, list) or not isinstance(providers, dict) or not (proxies or providers):
+        raise ValueError("订阅没有有效代理节点或代理提供器")
+    if any(not isinstance(v, dict) or not v.get("type") for v in providers.values()):
+        raise ValueError("代理提供器格式错误")
+    groups = doc.get("proxy-groups", [])
+    if not isinstance(groups, list):
+        raise ValueError("策略组格式错误")
+    names = set()
+    for entry in proxies + groups:
+        if not isinstance(entry, dict) or any(not isinstance(entry.get(k), str) or not entry[k].strip() for k in ("name", "type")):
+            raise ValueError("节点或策略组缺少名称或类型")
+        if entry["name"] in names:
+            raise ValueError(f"重复的节点或策略组名称：{entry['name']}")
+        names.add(entry["name"])
+    if nodes_only and "proxy-groups" not in doc and "rules" not in doc:
+        return
+    if not groups:
+        raise ValueError("订阅缺少策略组，请使用完整配置")
+    rules = doc.get("rules")
+    if not isinstance(rules, list) or not rules or not all(isinstance(r, str) and "," in r for r in rules):
+        raise ValueError("订阅缺少有效规则，请使用完整配置")
+    available = names | RESERVED_PROXY_GROUP_NAMES
+    for rule in rules:
+        if rule.upper().startswith("MATCH,") and rule.split(",")[1].strip() not in available:
+            raise ValueError("最终规则引用不存在的节点或策略组")
+    dependencies = TopologicalSorter()
+    for group in groups:
+        members = group.get("proxies", [])
+        uses = group.get("use", [])
+        if not isinstance(members, list) or not isinstance(uses, list):
+            raise ValueError("策略组成员格式错误")
+        if not (members or uses or any(group.get(k) for k in ("include-all", "include-all-proxies", "include-all-providers"))):
+            raise ValueError(f"策略组 {group['name']} 为空")
+        if any(not isinstance(p, str) or p not in available for p in members) or any(not isinstance(p, str) or p not in providers for p in uses):
+            raise ValueError(f"策略组 {group['name']} 引用不存在的节点或提供器")
+        dependencies.add(group["name"], *members)
+    try:
+        dependencies.prepare()
+    except CycleError as exc:
+        raise ValueError("策略组存在循环引用") from exc
+
+
+def validate_rendered_config_snapshot(content: bytes) -> None:
+    validate_config(parse_config(content))
+
 
 def load_custom_proxy_groups() -> list[dict]:
-    payload = load_json_file(CUSTOM_PROXY_GROUPS_FILE)
-    groups = payload.get("groups") if isinstance(payload, dict) else []
-    return groups if isinstance(groups, list) else []
+    return load_json_file(CUSTOM_PROXY_GROUPS_FILE).get("groups", [])
 
-def save_custom_proxy_groups(groups: list[dict]) -> None:
-    CUSTOM_PROXY_GROUPS_FILE.write_text(
-        json.dumps({"groups": groups}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
 
-def strip_custom_proxy_group_block(text: str) -> str:
-    pattern = re.compile(
-        rf"^{re.escape(CUSTOM_GROUP_BLOCK_START)}\n.*?^{re.escape(CUSTOM_GROUP_BLOCK_END)}\n?",
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    return pattern.sub("", text)
+def apply_groups(doc: dict, groups: list[dict]) -> None:
+    native = doc.get("proxy-groups", [])
+    available = {p["name"] for p in doc.get("proxies", []) + native} | RESERVED_PROXY_GROUP_NAMES
+    selectors = {g["name"]: g for g in native if g["type"] == "select"}
+    root = next((r.split(",")[1].strip() for r in reversed(doc.get("rules", []))
+                 if r.upper().startswith("MATCH,")), "")
+    added = []
+    for group in groups:
+        name = group["name"]
+        if name in available:
+            raise ValueError(f"自定义组 {name} 与订阅节点或策略组重名")
+        members = [p for p in group["proxies"] if p in available]
+        if not members:
+            continue
+        item = {k: group[k] for k in ("name", "type", "url", "interval") if k in group}
+        item["proxies"] = members
+        native.append(item)
+        selector = selectors.get(group.get("sourceGroup")) or selectors.get(root)
+        if selector and selector["name"] not in members:
+            selector.setdefault("proxies", []).insert(0, name)
+        added.append(name)
+    if added:
+        doc["x-stack-custom-groups"] = added
 
-def native_proxy_group_names(text: str) -> set[str]:
-    clean_text = strip_custom_proxy_group_block(text)
-    return names_in_section(clean_text, "proxy-groups")
 
-def custom_group_names_in_text(text: str) -> list[str]:
-    names: list[str] = []
-    block_match = re.search(
-        rf"^{re.escape(CUSTOM_GROUP_BLOCK_START)}\n(.*?)^{re.escape(CUSTOM_GROUP_BLOCK_END)}",
-        text,
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    if not block_match:
-        return names
-    for match in re.finditer(r"-\s*\{\s*name:\s*(?:'([^']+)'|\"([^\"]+)\"|([^,\n}]+))", block_match.group(1)):
-        name = next((item for item in match.groups() if item), "").strip()
-        if name:
-            names.append(name)
-    return names
+def without_overrides(text: str) -> dict:
+    # Keep the underlying subscription when editing an already generated file.
+    text = strip_direct_rules(text)
+    doc = parse_config(text)
+    previous = set(doc.pop("x-stack-custom-groups", []))
+    if previous:
+        doc["proxy-groups"] = [g for g in doc["proxy-groups"] if g["name"] not in previous]
+        for group in doc["proxy-groups"]:
+            if "proxies" in group:
+                group["proxies"] = [p for p in group["proxies"] if p not in previous]
+    return doc
+
+
+def apply_custom_proxy_groups_to_text(text: str, groups: list[dict]) -> str:
+    doc = without_overrides(text)
+    validate_config(doc)
+    apply_groups(doc, groups)
+    return apply_direct_rules_to_text(dump_config(doc))
+
 
 def validate_custom_proxy_group(payload: dict, *, existing_custom_names: set[str], native_names: set[str]) -> dict:
     name = str(payload.get("name") or "").strip()
@@ -439,107 +481,6 @@ def validate_custom_proxy_group(payload: dict, *, existing_custom_names: set[str
             group["interval"] = DEFAULT_CUSTOM_GROUP_HEALTH_INTERVAL
     return group
 
-def custom_proxy_group_line(group: dict) -> str:
-    parts = [
-        f"name: {yaml_scalar(group['name'])}",
-        f"type: {group['type']}",
-        "proxies: [" + ", ".join(yaml_scalar(item) for item in group.get("proxies", [])) + "]",
-    ]
-    if group.get("type") in {"url-test", "fallback"}:
-        parts.append(f"url: {yaml_scalar(group.get('url') or DEFAULT_CUSTOM_GROUP_HEALTH_URL)}")
-        parts.append(f"interval: {int(group.get('interval') or DEFAULT_CUSTOM_GROUP_HEALTH_INTERVAL)}")
-    return "    - { " + ", ".join(parts) + " }"
-
-def valid_custom_proxy_groups_for_text(text: str, groups: list[dict]) -> list[dict]:
-    clean_text = strip_custom_proxy_group_block(text)
-    available = names_in_section(clean_text, "proxies") | native_proxy_group_names(clean_text) | RESERVED_PROXY_GROUP_NAMES
-    valid_groups: list[dict] = []
-    for group in groups:
-        name = str(group.get("name") or "").strip()
-        if not name:
-            continue
-        proxies = [str(item).strip() for item in group.get("proxies") or [] if str(item).strip()]
-        valid_proxies = [proxy for proxy in proxies if proxy in available]
-        missing_proxies = [proxy for proxy in proxies if proxy not in available]
-        if missing_proxies:
-            log(f"自定义策略组 {name} 生成配置时已跳过不存在节点引用: {', '.join(missing_proxies)}")
-        if not valid_proxies:
-            log(f"自定义策略组 {name} 没有可用节点，已跳过写入")
-            continue
-        sanitized = dict(group)
-        sanitized["name"] = name
-        sanitized["proxies"] = valid_proxies
-        valid_groups.append(sanitized)
-    return valid_groups
-
-def add_custom_names_to_main_selectors(text: str, custom_names: list[str]) -> str:
-    if not custom_names:
-        return text
-
-    custom_items = [yaml_scalar(name) for name in custom_names]
-    lines = text.splitlines()
-    result: list[str] = []
-    for line in lines:
-        if "type: select" in line and "proxies: [" in line and "自动选择" in line and "故障转移" in line:
-            prefix, rest = line.split("proxies: [", 1)
-            current = rest.split("]", 1)[0]
-            missing = [item for item, name in zip(custom_items, custom_names) if name not in current]
-            if missing:
-                line = f"{prefix}proxies: [{', '.join(missing)}, {rest}"
-        result.append(line)
-    return "\n".join(result) + ("\n" if text.endswith("\n") else "")
-
-def remove_custom_names_from_main_selectors(text: str, custom_names: list[str]) -> str:
-    if not custom_names:
-        return text
-
-    lines = text.splitlines()
-    result: list[str] = []
-    encoded_names = {yaml_scalar(name) for name in custom_names}
-    raw_names = set(custom_names)
-    for line in lines:
-        if "type: select" in line and "proxies: [" in line and "自动选择" in line and "故障转移" in line:
-            prefix, rest = line.split("proxies: [", 1)
-            values, suffix = rest.split("]", 1)
-            kept = [
-                item.strip()
-                for item in values.split(",")
-                if item.strip() and item.strip() not in encoded_names and item.strip().strip("'\"") not in raw_names
-            ]
-            line = f"{prefix}proxies: [{', '.join(kept)}]{suffix}"
-        result.append(line)
-    return "\n".join(result) + ("\n" if text.endswith("\n") else "")
-
-def apply_custom_proxy_groups_to_text(text: str, groups: list[dict]) -> str:
-    previous_custom_names = custom_group_names_in_text(text)
-    text = strip_custom_proxy_group_block(text)
-    text = remove_custom_names_from_main_selectors(text, previous_custom_names)
-    valid_groups = valid_custom_proxy_groups_for_text(text, groups)
-    if not valid_groups:
-        return text
-
-    text = add_custom_names_to_main_selectors(text, [group["name"] for group in valid_groups])
-    block = "\n".join(
-        [CUSTOM_GROUP_BLOCK_START]
-        + [custom_proxy_group_line(group) for group in valid_groups]
-        + [CUSTOM_GROUP_BLOCK_END]
-    )
-    marker = "\nrules:"
-    if marker not in text:
-        raise ValueError("配置缺少 rules 段，无法插入自定义策略组")
-    return text.replace(marker, f"\n{block}{marker}", 1)
-
-def apply_custom_proxy_groups_file() -> bool:
-    ensure_generated_config_exists()
-    if not GENERATED_CONFIG_FILE.exists():
-        raise ValueError("generated.yaml 不存在")
-    current = GENERATED_CONFIG_FILE.read_text(encoding="utf-8")
-    updated = apply_custom_proxy_groups_to_text(current, load_custom_proxy_groups())
-    if updated == current:
-        return False
-    GENERATED_CONFIG_FILE.write_text(updated, encoding="utf-8")
-    return True
-
 
 def load_flow_cache() -> dict[str, dict]:
     data = load_json_file(SUBSTORE_FLOW_CACHE_FILE)
@@ -547,111 +488,7 @@ def load_flow_cache() -> dict[str, dict]:
 
 
 def save_flow_cache(cache: dict[str, dict]) -> None:
-    SUBSTORE_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    SUBSTORE_FLOW_CACHE_FILE.write_text(
-        json.dumps(cache, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-
-def build_rendered_config_cache_key(env: dict[str, str], source_url: str) -> str:
-    source_name = (env.get("SUBSTORE_SOURCE_NAME") or "").strip()
-    if source_name:
-        source_kind = (env.get("SUBSTORE_SOURCE_KIND") or "sub").strip() or "sub"
-        return f"substore:{source_kind}:{source_name}"
-    return f"remote:{source_url.strip()}"
-
-
-def get_rendered_config_cache_file(cache_key: str) -> Path:
-    digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()
-    return RENDERED_CONFIG_CACHE_DIR / f"{digest}.yaml"
-
-
-def yaml_sequence_item_count(text: str, key: str) -> int:
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if not re.match(rf"^{re.escape(key)}:\s*$", line):
-            continue
-        base_indent = len(line) - len(line.lstrip())
-        count = 0
-        for child in lines[index + 1 :]:
-            if not child.strip() or child.lstrip().startswith("#"):
-                continue
-            indent = len(child) - len(child.lstrip())
-            if indent <= base_indent:
-                break
-            if child.lstrip().startswith("- "):
-                count += 1
-        return count
-    return -1
-
-
-def yaml_mapping_has_entries(text: str, key: str) -> bool:
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if not re.match(rf"^{re.escape(key)}:\s*$", line):
-            continue
-        base_indent = len(line) - len(line.lstrip())
-        for child in lines[index + 1 :]:
-            if not child.strip() or child.lstrip().startswith("#"):
-                continue
-            return len(child) - len(child.lstrip()) > base_indent
-        return False
-    return False
-
-
-def validate_rendered_config_snapshot(content: bytes) -> None:
-    text = content.decode("utf-8")
-    proxy_count = yaml_sequence_item_count(text, "proxies")
-    has_proxy_providers = yaml_mapping_has_entries(text, "proxy-providers")
-    group_count = yaml_sequence_item_count(text, "proxy-groups")
-    rule_count = yaml_sequence_item_count(text, "rules")
-    if proxy_count <= 0 and not has_proxy_providers:
-        raise ValueError("配置快照没有代理节点或代理提供器")
-    if group_count <= 0:
-        raise ValueError("配置快照缺少策略组")
-    if rule_count <= 0:
-        raise ValueError("配置快照缺少规则")
-
-
-def load_rendered_config_cache(cache_key: str) -> bytes | None:
-    cache_file = get_rendered_config_cache_file(cache_key)
-    if not cache_file.exists():
-        return None
-    content = cache_file.read_bytes()
-    try:
-        validate_rendered_config_snapshot(content)
-    except Exception as exc:  # noqa: BLE001
-        log(f"忽略无效配置快照 key={cache_key} error={exc}")
-        return None
-    return content
-
-
-def save_rendered_config_cache(cache_key: str, content: bytes) -> None:
-    validate_rendered_config_snapshot(content)
-    RENDERED_CONFIG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    get_rendered_config_cache_file(cache_key).write_bytes(content)
-
-
-def delete_rendered_config_cache(cache_key: str) -> None:
-    get_rendered_config_cache_file(cache_key).unlink(missing_ok=True)
-
-
-def load_source_rendered_config(kind: str, name: str, source_url: str = "") -> tuple[str, bytes] | None:
-    cache_keys = [f"substore:{kind}:{name}"]
-    if source_url:
-        cache_keys.append(f"remote:{source_url}")
-    cache_keys.sort(
-        key=lambda cache_key: get_rendered_config_cache_file(cache_key).stat().st_mtime
-        if get_rendered_config_cache_file(cache_key).exists()
-        else 0,
-        reverse=True,
-    )
-    for cache_key in cache_keys:
-        content = load_rendered_config_cache(cache_key)
-        if content is not None:
-            return cache_key, content
-    return None
+    atomic_write(SUBSTORE_FLOW_CACHE_FILE, json.dumps(cache, ensure_ascii=False).encode())
 
 
 def cache_flow_result(name: str, payload: dict) -> None:
@@ -758,11 +595,6 @@ def derive_source_name(source_url: str) -> str:
     return safe or "auto-subscription"
 
 
-def list_substore_subs(base_url: str) -> list[dict]:
-    payload = json.loads(http_request(f"{base_url}/api/subs").decode("utf-8"))
-    return payload.get("data") or []
-
-
 def build_remote_source(name: str, source_url: str, display_name: str | None = None) -> dict[str, object]:
     resolved_display_name = display_name or inspect_subscription_display_name(source_url) or derive_source_display_name(source_url)
     return {
@@ -786,68 +618,128 @@ def build_remote_source(name: str, source_url: str, display_name: str | None = N
     }
 
 
-def is_substore_resource_not_found(exc: urllib.error.HTTPError) -> bool:
-    try:
-        payload = json.loads(exc.read().decode("utf-8"))
-    except Exception:
-        return False
-    error = payload.get("error")
-    return isinstance(error, dict) and error.get("code") == "RESOURCE_NOT_FOUND"
+def substore_url(env: dict) -> str:
+    return env.get("SUBSTORE_BASE_URL", DEFAULT_SUBSTORE_BASE_URL).rstrip("/")
 
 
-def recreate_substore_source(base_url: str, source: dict[str, object]) -> None:
-    name = (source.get("name") or "").strip()
-    if not name:
-        raise ValueError("来源名称不能为空")
-    encoded_name = urllib.parse.quote(name, safe="")
-    try:
-        http_request(f"{base_url}/api/sub/{encoded_name}", method="DELETE", timeout=30)
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404 and not is_substore_resource_not_found(exc):
-            raise
-    http_request(
-        f"{base_url}/api/subs",
-        method="POST",
-        data=json.dumps(source, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        timeout=30,
-    )
+def substore_list(env: dict, kind: str, timeout=60) -> list[dict]:
+    path = "subs" if kind == "sub" else "collections"
+    payload = json.loads(http_request(f"{substore_url(env)}/api/{path}", timeout=timeout))
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ValueError("Sub-Store 未返回有效订阅列表")
+    return payload["data"]
 
 
-def get_substore_items(kind: str) -> list[dict]:
-    payload = load_substore_data()
-    key = "collections" if kind == "collection" else "subs"
-    items = payload.get(key)
-    return items if isinstance(items, list) else []
-
-
-def delete_substore_source(kind: str, name: str) -> dict[str, str]:
-    base_url = load_stack_env().get("SUBSTORE_BASE_URL", DEFAULT_SUBSTORE_BASE_URL).rstrip("/")
-    encoded_name = urllib.parse.quote(name, safe="")
-    endpoint = f"{base_url}/api/collection/{encoded_name}" if kind == "collection" else f"{base_url}/api/sub/{encoded_name}"
-    try:
-        http_request(endpoint, method="DELETE", timeout=30)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise ValueError("要删除的配置不存在") from exc
-        raise
-
+def fetch_substore_sources() -> dict:
     env = load_stack_env()
-    active_kind = (env.get("SUBSTORE_SOURCE_KIND") or "sub").strip() or "sub"
-    active_name = (env.get("SUBSTORE_SOURCE_NAME") or "").strip()
-    if active_kind == kind and active_name == name:
-        save_stack_env(
-            {
-                "SUBSTORE_SOURCE_KIND": "",
-                "SUBSTORE_SOURCE_NAME": "",
-            }
-        )
 
-    return {
-        "kind": kind,
-        "name": name,
-        "active_cleared": "true" if active_kind == kind and active_name == name else "false",
-    }
+    def public(kind):
+        return [{"kind": kind, "name": item["name"],
+                 "displayName": item.get("displayName") or item.get("display-name") or "",
+                 "url": item.get("url") or ""} for item in substore_list(env, kind) if item.get("name")]
+    return {"subs": public("sub"), "collections": public("collection")}
+
+
+def fingerprint(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def source_details(env: dict) -> tuple[str, str, bool]:
+    """Resolve a live definition. Only unprocessed, single remote URLs are complete configs."""
+    target = resolve_source_url(env)
+    name = env.get("SUBSTORE_SOURCE_NAME", "").strip()
+    if not name:
+        return target, fingerprint(target), False
+    kind = env.get("SUBSTORE_SOURCE_KIND") or "sub"
+    source = next((s for s in substore_list(env, kind) if s.get("name") == name), None)
+    if source is None:
+        raise ValueError(f"订阅来源「{name}」已失效或已改名，请刷新列表后重新选择")
+    if kind == "collection":
+        members = {s["name"]: s for s in substore_list(env, "sub")}
+        names = source.get("subscriptions", [])
+        if not isinstance(names, list) or any(n not in members for n in names):
+            raise ValueError("组合订阅包含已失效的成员，请先修复组合")
+        return target, fingerprint([target, source, [members[n] for n in names]]), True
+    url = (source.get("url") or "").strip()
+    direct = (url.startswith(("http://", "https://")) and "\n" not in url
+              and source.get("source", "remote") == "remote" and not source.get("mergeSources")
+              and not source.get("ua") and not source.get("passThroughUA")
+              and (not source.get("process") or source["process"] == DEFAULT_SUBSTORE_PROCESS))
+    return (url if direct else target), fingerprint([target, source]), not direct
+
+
+def resolve_subscription_fetch_url(env: dict[str, str]) -> str:
+    return source_details(env)[0]
+
+
+def undo_mirror(env: dict, name: str, url: str, title: str, previous: dict | None) -> None:
+    current = next((s for s in substore_list(env, "sub") if s.get("name") == name), None)
+    if not current or current.get("url") != url or current.get("displayName") != title:
+        raise RuntimeError("Sub-Store 来源已被外部修改，无法回滚镜像")
+    endpoint = f"{substore_url(env)}/api/sub/{urllib.parse.quote(name, safe='')}"
+    if previous is None:
+        http_request(endpoint, method="DELETE", timeout=30)
+    else:
+        fields = {key: previous.get(key) for key in ("displayName", "display-name")}
+        http_request(endpoint, method="PATCH", data=json.dumps(fields).encode(),
+                     headers={"Content-Type": "application/json"}, timeout=30)
+
+
+def mirror_subscription(env: dict, url: str, title: str, undo: ExitStack) -> tuple[str, bool]:
+    subs = substore_list(env, "sub")
+    existing = next((s for s in subs if (s.get("url") or "").strip() == url), None)
+    if existing:
+        name = existing["name"]
+        if (existing.get("displayName") or existing.get("display-name")) != title:
+            http_request(f"{substore_url(env)}/api/sub/{urllib.parse.quote(name, safe='')}",
+                         method="PATCH", data=json.dumps({"displayName": title, "display-name": title}).encode(),
+                         headers={"Content-Type": "application/json"}, timeout=30)
+            undo.callback(undo_mirror, env, name, url, title, existing)
+        return name, False
+    name = choose_source_name(url, {s["name"] for s in subs})
+    http_request(f"{substore_url(env)}/api/subs", method="POST",
+                 data=json.dumps(build_remote_source(name, url, title)).encode(),
+                 headers={"Content-Type": "application/json"}, timeout=30)
+    undo.callback(undo_mirror, env, name, url, title, None)
+    return name, True
+
+
+def source_keys(kind="", name="", url="") -> dict:
+    return {"SUBSTORE_SOURCE_KIND": kind, "SUBSTORE_SOURCE_NAME": name, "SUBSCRIPTION_URL": url}
+
+
+def snapshot_path(env: dict) -> Path:
+    name = env.get("SUBSTORE_SOURCE_NAME")
+    identity = [env.get("SUBSTORE_SOURCE_KIND") or "sub", name] if name else ["remote", env.get("SUBSCRIPTION_URL")]
+    return RENDERED_CONFIG_CACHE_DIR / (fingerprint(identity) + ".json")
+
+
+def environment_version(env: dict) -> str:
+    settings = {}
+    patch_environment(settings, env)
+    return fingerprint(settings)
+
+
+def read_snapshot(env: dict, version: str) -> bytes | None:
+    # Only cache the unpatched document. Even a cache hit gets fresh env, groups and rules.
+    try:
+        record = load_json_file(snapshot_path(env))
+        if record.get("version") != version:
+            return None
+        raw = record["source"].encode()
+        if hashlib.sha256(raw).hexdigest() != record["digest"]:
+            return None
+        if record["environment"] != environment_version(env):
+            log("运行环境已变化，使用原始订阅重新渲染")
+        return raw
+    except (ValueError, KeyError, AttributeError):
+        return None
+
+
+def snapshot_bytes(env: dict, version: str, raw: bytes) -> bytes:
+    return json.dumps({"version": version, "environment": environment_version(env),
+                       "source": raw.decode(), "digest": hashlib.sha256(raw).hexdigest()},
+                      ensure_ascii=False).encode()
 
 
 def choose_source_name(source_url: str, existing_names: set[str]) -> str:
@@ -859,38 +751,6 @@ def choose_source_name(source_url: str, existing_names: set[str]) -> str:
         if candidate not in existing_names:
             return candidate
     raise ValueError("自动生成来源名称失败")
-
-
-def find_substore_sub(name: str) -> dict | None:
-    name = name.strip()
-    if not name:
-        return None
-    sources: list[dict] = []
-    for path in (SUBSTORE_RUNTIME_DATA_FILE, SUBSTORE_LOCAL_DATA_FILE):
-        payload = load_json_file(path)
-        subs = payload.get("subs")
-        if isinstance(subs, list):
-            sources.extend(item for item in subs if isinstance(item, dict))
-    for item in sources:
-        if (item.get("name") or "").strip() == name:
-            return item
-    return None
-
-
-def find_substore_sub_by_url(source_url: str) -> dict | None:
-    target_url = source_url.strip()
-    if not target_url:
-        return None
-    sources: list[dict] = []
-    for path in (SUBSTORE_RUNTIME_DATA_FILE, SUBSTORE_LOCAL_DATA_FILE):
-        payload = load_json_file(path)
-        subs = payload.get("subs")
-        if isinstance(subs, list):
-            sources.extend(item for item in subs if isinstance(item, dict))
-    for item in sources:
-        if (item.get("url") or "").strip() == target_url:
-            return item
-    return None
 
 
 def parse_flow_header_value(raw_value: str) -> dict | None:
@@ -927,178 +787,12 @@ def parse_flow_header_value(raw_value: str) -> dict | None:
     return payload
 
 
-def parse_int(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        value = value.strip()
-        if not value:
-            return None
-        try:
-            return int(value)
-        except ValueError:
-            return None
-    return None
-
-
-def normalize_flow_signature(payload: dict | None) -> tuple[int, int, int] | None:
-    if not isinstance(payload, dict):
-        return None
-    total = parse_int(payload.get("total"))
-    usage = payload.get("usage")
-    upload = parse_int((usage or {}).get("upload")) if isinstance(usage, dict) else None
-    download = parse_int((usage or {}).get("download")) if isinstance(usage, dict) else None
-    if total is None or upload is None or download is None:
-        return None
-    return total, upload, download
-
-
-def iter_root_resource_caches() -> list[dict]:
-    items: list[dict] = []
-    for path in (SUBSTORE_ROOT_DATA_FILE, SUBSTORE_ROOT_FALLBACK_FILE):
-        payload = load_json_file(path)
-        raw = payload.get("sub-store-cached-resource")
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        try:
-            caches = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(caches, dict):
-            continue
-        for cache_key, item in caches.items():
-            if not isinstance(item, dict):
-                continue
-            data = item.get("data")
-            if not isinstance(data, str) or not data.strip():
-                continue
-            items.append(
-                {
-                    "key": cache_key,
-                    "time": int(item.get("time") or 0),
-                    "data": data,
-                }
-            )
-    return items
-
-
-def iter_root_header_caches() -> list[dict]:
-    items: list[dict] = []
-    for path in (SUBSTORE_ROOT_DATA_FILE, SUBSTORE_ROOT_FALLBACK_FILE):
-        payload = load_json_file(path)
-        raw = payload.get("sub-store-cached-headers-resource")
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        try:
-            caches = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(caches, dict):
-            continue
-        for cache_key, item in caches.items():
-            if not isinstance(item, dict):
-                continue
-            flow_data = parse_flow_header_value(str(item.get("data") or ""))
-            if not flow_data:
-                continue
-            items.append(
-                {
-                    "key": cache_key,
-                    "time": int(item.get("time") or 0),
-                    "raw": str(item.get("data") or ""),
-                    "data": flow_data,
-                }
-            )
-    return items
-
-
-def get_latest_root_cached_flow() -> dict | None:
-    entries = iter_root_header_caches()
-    if not entries:
-        return None
-    latest = max(entries, key=lambda item: item["time"])
-    return latest["data"]
-
-
 def get_cached_or_local_flow(name: str) -> dict | None:
     cached = get_cached_flow_result(name)
     if cached:
         return cached
 
     return None
-
-
-def extract_search_tokens(*values: str) -> set[str]:
-    ignored = {
-        "api",
-        "authorize",
-        "clash",
-        "clashmeta",
-        "com",
-        "download",
-        "http",
-        "https",
-        "meta",
-        "substore",
-        "token",
-        "www",
-    }
-    tokens: set[str] = set()
-    for value in values:
-        for token in re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", value.lower()):
-            if token in ignored or token.isdigit():
-                continue
-            if re.search(r"[\u4e00-\u9fff]", token):
-                if len(token) >= 2:
-                    tokens.add(token)
-                continue
-            if len(token) >= 4:
-                tokens.add(token)
-    return tokens
-
-
-def find_cached_subscription_resource(name: str) -> bytes | None:
-    source = find_substore_sub(name) or {}
-    flow = refresh_live_flow(name) or get_cached_flow_result(name)
-    flow_signature = normalize_flow_signature(flow)
-    if flow_signature is None:
-        return None
-
-    header_entries = {item["key"]: item for item in iter_root_header_caches()}
-    markers = extract_search_tokens(
-        name,
-        str(source.get("displayName") or ""),
-        str(source.get("display-name") or ""),
-        str(source.get("url") or ""),
-    )
-
-    matched_by_signature: list[dict] = []
-    matched_by_marker: list[dict] = []
-    for resource in iter_root_resource_caches():
-        resource_text = resource["data"].lower()
-        marker_score = sum(len(token) for token in markers if token in resource_text)
-        marker_matched = marker_score > 0
-        if marker_matched:
-            matched_by_marker.append({**resource, "marker_score": marker_score})
-        header = header_entries.get(resource["key"])
-        if not header:
-            continue
-        if normalize_flow_signature(header.get("data")) != flow_signature:
-            continue
-        matched_by_signature.append({**resource, "marker_score": marker_score})
-
-    if matched_by_signature:
-        prioritized = [item for item in matched_by_signature if item in matched_by_marker]
-        best = max(prioritized or matched_by_signature, key=lambda item: (item["marker_score"], item["time"]))
-        return best["data"].encode("utf-8")
-
-    if not matched_by_marker:
-        return None
-
-    best = max(matched_by_marker, key=lambda item: (item["marker_score"], item["time"]))
-    return best["data"].encode("utf-8")
 
 
 def refresh_live_flow(name: str) -> dict | None:
@@ -1133,58 +827,6 @@ def fetch_live_or_cached_flow(name: str) -> dict:
             "details": "No cached flow info available",
         },
     }
-
-
-def ensure_auto_remote_source(
-    source_url: str,
-    env: dict[str, str],
-    display_name: str | None = None,
-) -> dict[str, str]:
-    base_url = env.get("SUBSTORE_BASE_URL", DEFAULT_SUBSTORE_BASE_URL).rstrip("/")
-    resolved_display_name = display_name or inspect_subscription_display_name(source_url) or derive_source_display_name(source_url)
-    for item in list_substore_subs(base_url):
-        if (item.get("url") or "").strip() == source_url:
-            source_name = (item.get("name") or "").strip()
-            current_display_name = (
-                item.get("displayName") or item.get("display-name") or derive_source_display_name(source_url)
-            ).strip()
-            if current_display_name != resolved_display_name:
-                recreate_substore_source(
-                    base_url,
-                    build_remote_source(source_name, source_url, resolved_display_name),
-                )
-                current_display_name = resolved_display_name
-            return {"name": source_name, "displayName": current_display_name}
-
-    existing_names = {(item.get("name") or "").strip() for item in list_substore_subs(base_url) if (item.get("name") or "").strip()}
-    source_name = choose_source_name(source_url, existing_names)
-    source = build_remote_source(source_name, source_url, resolved_display_name)
-    recreate_substore_source(base_url, source)
-    return {
-        "name": source_name,
-        "displayName": (source.get("displayName") or "").strip(),
-        "created": "true",
-    }
-
-
-def verify_substore_source(kind: str, name: str, env: dict[str, str]) -> str:
-    base_url = env.get("SUBSTORE_BASE_URL", DEFAULT_SUBSTORE_BASE_URL).rstrip("/")
-    encoded_name = urllib.parse.quote(name, safe="")
-    if kind == "collection":
-        source_url = f"{base_url}/download/collection/{encoded_name}?target=ClashMeta"
-    else:
-        source_url = f"{base_url}/download/{encoded_name}?target=ClashMeta"
-    last_error: Exception | None = None
-    for _ in range(5):
-        try:
-            http_request(source_url, timeout=30)
-            return source_url
-        except Exception as exc:
-            last_error = exc
-            time.sleep(0.6)
-    if last_error is not None:
-        raise last_error
-    return source_url
 
 
 def is_loopback_url(url: str) -> bool:
@@ -1259,58 +901,12 @@ def build_subscription_request_headers(profile: str = "clash.meta") -> dict[str,
     raise ValueError(f"未知订阅请求配置：{profile}")
 
 
-_SUBSCRIPTION_BODY_PREFIXES = (
-    b"hysteria2://",
-    b"hysteria://",
-    b"vless://",
-    b"vmess://",
-    b"ss://",
-    b"ssr://",
-    b"trojan://",
-    b"tuic://",
-    b"wireguard://",
-)
-_SUBSCRIPTION_YAML_PATTERN = re.compile(
-    rb"(?m)^(?:mixed-port|port|socks-port|redir-port|tproxy-port|mode|proxies|proxy-providers|proxy-groups|rules)\s*:"
-)
-
-
-def _looks_like_subscription_data(body: bytes) -> bool:
-    sample = body[:4096].lstrip()
-    if sample.startswith(_SUBSCRIPTION_BODY_PREFIXES):
-        return True
-    if _SUBSCRIPTION_YAML_PATTERN.search(sample):
-        return True
-    try:
-        decoded = base64.b64decode(sample, validate=True)
-        return bool(decoded.strip())
-    except Exception:
-        return False
-
-
 def validate_subscription_response(body: bytes, headers: dict[str, str]) -> None:
     if not body.strip():
         raise ValueError("订阅返回空内容")
-
-    clean = body.lstrip()
-    if _looks_like_subscription_data(clean):
-        return
-
-    sample = clean[:2048].lower()
-    if sample.startswith((b"<!doctype html", b"<html")):
-        server = str(headers.get("server") or "").strip().lower()
-        reason = "订阅返回 HTML 页面"
-        if server == "cloudflare" or headers.get("cf-ray") or headers.get("cf-mitigated"):
-            reason += "，可能被 Cloudflare 防护页拦截"
-        raise ValueError(reason)
-
-    content_type = str(headers.get("content-type") or "").lower()
-    if "text/html" in content_type:
-        server = str(headers.get("server") or "").strip().lower()
-        reason = "订阅返回 HTML 页面"
-        if server == "cloudflare" or headers.get("cf-ray") or headers.get("cf-mitigated"):
-            reason += "，可能被 Cloudflare 防护页拦截"
-        raise ValueError(reason)
+    if body.lstrip().startswith(b"<") or "text/html" in headers.get("content-type", "").lower():
+        raise ValueError("订阅返回 HTML 页面")
+    validate_config(parse_config(body), nodes_only=True)
 
 
 def fetch_subscription_once(
@@ -1343,7 +939,6 @@ def fetch_subscription_payload(
     url: str,
     *,
     timeout: int = 60,
-    substore_name: str | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[bytes, dict[str, str], dict[str, object]]:
     stack_env = env or load_stack_env()
@@ -1386,16 +981,7 @@ def fetch_subscription_payload(
                 )
                 errors.append((attempt, exc))
 
-    cached_payload = find_cached_subscription_resource(substore_name or "")
-    if cached_payload is None:
-        raise ValueError(format_subscription_errors(errors))
-    log(f"订阅 {substore_name} 回源失败，已回退到本地缓存配置")
-    return cached_payload, {}, {"used_cached": True, "substore_name": substore_name or ""}
-
-
-def fetch_subscription_content(url: str, *, timeout: int = 60) -> bytes:
-    body, _, _ = fetch_subscription_payload(url, timeout=timeout)
-    return body
+    raise ValueError(format_subscription_errors(errors))
 
 
 def extract_subscription_flow(headers: dict[str, str]) -> dict | None:
@@ -1980,7 +1566,9 @@ def ping0_exit_cache_write(entries: dict[str, dict[str, object]]) -> None:
 def ping0_exit_ip_cached(proxy_name: str, max_age: int = 86400) -> str:
     with PING0_CACHE_LOCK:
         item = ping0_exit_cache_read().get(proxy_name)
-    if not isinstance(item, dict) or time.time() - float(item.get("ts") or 0) > max_age:
+        if not APPLIED_DIGEST or not isinstance(item, dict) or item.get("config") != APPLIED_DIGEST:
+            return ""
+    if time.time() - float(item.get("ts") or 0) > max_age:
         return ""
     ip = str(item.get("ip") or "").strip()
     try:
@@ -1993,7 +1581,7 @@ def ping0_exit_ip_cached(proxy_name: str, max_age: int = 86400) -> str:
 def ping0_exit_ip_store(proxy_name: str, ip: str) -> None:
     with PING0_CACHE_LOCK:
         entries = ping0_exit_cache_read()
-        entries[proxy_name] = {"ip": ip, "ts": time.time()}
+        entries[proxy_name] = {"ip": ip, "ts": time.time(), "config": APPLIED_DIGEST}
         ping0_exit_cache_write(entries)
 
 
@@ -2111,7 +1699,7 @@ def probe_proxy_exit_ip(proxy_name: str, *, fresh: bool = False) -> dict[str, ob
         return {"ip": cached, "cached": True}
     with route_through_node(proxy_name):
         ip = _ping0_fetch_exit_ip(proxy_name)
-    ping0_exit_ip_store(proxy_name, ip)
+        ping0_exit_ip_store(proxy_name, ip)
     return {"ip": ip}
 
 
@@ -2493,20 +2081,6 @@ def resolve_source_url(env: dict[str, str], *, allow_empty: bool = False) -> str
     return source_url
 
 
-def resolve_subscription_fetch_url(env: dict[str, str]) -> str:
-    source_name = env.get("SUBSTORE_SOURCE_NAME", "").strip()
-    source_kind = env.get("SUBSTORE_SOURCE_KIND", "sub").strip() or "sub"
-    if source_name and source_kind == "sub":
-        source = next(
-            (item for item in get_substore_items("sub") if (item.get("name") or "").strip() == source_name),
-            None,
-        )
-        source_url = ((source or {}).get("url") or "").strip()
-        if source_url:
-            return source_url
-    return resolve_source_url(env)
-
-
 def describe_source_transport(env: dict[str, str]) -> str:
     source_name = env.get("SUBSTORE_SOURCE_NAME", "").strip()
     if not source_name:
@@ -2522,15 +2096,6 @@ def describe_parse_format(env: dict[str, str]) -> str:
     if not source_name:
         return "Clash / Mihomo"
     return "ClashMeta（Clash）"
-
-
-def replace_or_append_line(text: str, pattern: str, replacement: str, *, anchor: str | None = None) -> str:
-    updated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
-    if count:
-        return updated
-    if anchor and anchor in updated:
-        return updated.replace(anchor, f"{anchor}\n{replacement}", 1)
-    return f"{updated.rstrip()}\n{replacement}\n"
 
 
 def load_direct_rules() -> list[str]:
@@ -2586,14 +2151,17 @@ def build_proxy_pac(proxy_host: str, proxy_port: str) -> str:
     )
 
 
-def apply_direct_rules_to_text(text: str) -> str:
-    # Replace our own block so cached snapshots pick up edits without duplicates.
-    text = re.sub(
+def strip_direct_rules(text: str) -> str:
+    return re.sub(
         r"(?m)^[ \t]*# local-direct-rules:start\n.*?^[ \t]*# local-direct-rules:end\n?",
         "",
         text.replace("\r\n", "\n"),
         flags=re.DOTALL,
     )
+
+
+def apply_direct_rules_to_text(text: str) -> str:
+    text = strip_direct_rules(text)
     rules = load_direct_rules()
     if not rules:
         return text
@@ -2620,90 +2188,44 @@ def apply_direct_rules_to_text(text: str) -> str:
 
 
 def patch_config(raw_text: str, env: dict[str, str]) -> str:
-    controller_addr = env.get("CONTROLLER_ADDR", "0.0.0.0:19090").strip() or "0.0.0.0:19090"
-    controller_secret = env.get("CONTROLLER_SECRET", "123456").strip() or "123456"
-    mixed_port = env.get("MIHOMO_MIXED_PORT", "7890").strip() or "7890"
-    allow_lan = env.get("MIHOMO_ALLOW_LAN", "true").strip().lower()
-    bind_address = env.get("MIHOMO_BIND_ADDRESS", "*").strip() or "*"
-    default_mode = env.get("MIHOMO_DEFAULT_MODE", "global").strip() or "global"
-
-    text = raw_text.replace("\r\n", "\n")
-    text = replace_or_append_line(
-        text,
-        r"^external-controller:\s*.*$",
-        f"external-controller: '{controller_addr}'",
-        anchor="log-level: silent",
-    )
-    text = replace_or_append_line(
-        text,
-        r"^secret:\s*.*$",
-        f"secret: '{controller_secret}'",
-        anchor=f"external-controller: '{controller_addr}'",
-    )
-    text = re.sub(r"^external-ui:\s*.*\n?", "", text, count=1, flags=re.MULTILINE)
-    text = replace_or_append_line(
-        text,
-        r"^mixed-port:\s*.*$",
-        f"mixed-port: {mixed_port}",
-        anchor=f"secret: '{controller_secret}'",
-    )
-    text = replace_or_append_line(
-        text,
-        r"^allow-lan:\s*.*$",
-        f"allow-lan: {'true' if allow_lan == 'true' else 'false'}",
-        anchor=f"mixed-port: {mixed_port}",
-    )
-    text = replace_or_append_line(
-        text,
-        r"^bind-address:\s*.*$",
-        f"bind-address: '{bind_address}'",
-        anchor=f"allow-lan: {'true' if allow_lan == 'true' else 'false'}",
-    )
-    if not re.search(r"^mode:\s*.*$", text, flags=re.MULTILINE):
-        text = replace_or_append_line(
-            text,
-            r"^mode:\s*.*$",
-            f"mode: {default_mode}",
-            anchor=f"bind-address: '{bind_address}'",
-        )
-
-    if not re.search(r"^ipv6:\s*.*$", text, flags=re.MULTILINE):
-        text = replace_or_append_line(
-            text,
-            r"^ipv6:\s*.*$",
-            "ipv6: false",
-            anchor=f"mode: {default_mode}",
-        )
-    else:
-        text = re.sub(r"^ipv6:\s*.*$", "ipv6: false", text, count=1, flags=re.MULTILINE)
-
-    geox_block = (
-        "geox-url:\n"
-        "  geoip: 'https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb'\n"
-        "  mmdb: 'https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb'"
-    )
-    text, count = re.subn(
-        r"^geox-url:\n(?:[ \t].*\n?)*",
-        f"{geox_block}\n",
-        text,
-        count=1,
-        flags=re.MULTILINE,
-    )
-    if count == 0:
-        text = text.replace(f"secret: '{controller_secret}'", f"secret: '{controller_secret}'\n{geox_block}", 1)
-
-    if not text.endswith("\n"):
-        text += "\n"
-    return apply_direct_rules_to_text(text)
+    doc = parse_config(strip_direct_rules(raw_text))
+    patch_environment(doc, env)
+    return apply_direct_rules_to_text(dump_config(doc))
 
 
-def render_subscription_config(body: bytes, env: dict[str, str]) -> bytes:
-    raw_config = body.decode("utf-8")
-    patched_text = apply_custom_proxy_groups_to_text(
-        patch_config(raw_config, env),
-        load_custom_proxy_groups(),
-    )
-    rendered = patched_text.encode("utf-8")
+def patch_environment(doc: dict, env: dict[str, str]) -> None:
+    for key in ("external-ui", "external-ui-url", "external-ui-name"):
+        doc.pop(key, None)
+    doc.update({
+        "external-controller": env.get("CONTROLLER_ADDR", "").strip() or "0.0.0.0:19090",
+        "secret": env.get("CONTROLLER_SECRET", "").strip() or "123456",
+        "mixed-port": int(env.get("MIHOMO_MIXED_PORT") or 7890),
+        "allow-lan": env.get("MIHOMO_ALLOW_LAN", "true").lower() == "true",
+        "bind-address": env.get("MIHOMO_BIND_ADDRESS", "").strip() or "*",
+        "ipv6": False,
+        "geox-url": {"geoip": GEOIP_URL, "mmdb": MMDB_URL},
+    })
+    doc.setdefault("mode", env.get("MIHOMO_DEFAULT_MODE") or "global")
+
+
+def render_subscription_config(body: bytes, env: dict[str, str], *, exported=False, groups=None) -> bytes:
+    doc = parse_config(body)
+    validate_config(doc, nodes_only=exported)
+    if exported and "proxy-groups" not in doc:
+        # Sub-Store ClashMeta exports contain nodes only. Do not borrow another source's rules.
+        name = "Proxy"
+        nodes = [p["name"] for p in doc.get("proxies", [])]
+        while name in nodes:
+            name += "-1"
+        selector = {"name": name, "type": "select", "proxies": nodes}
+        if doc.get("proxy-providers"):
+            selector["use"] = list(doc["proxy-providers"])
+        doc["proxy-groups"] = [selector]
+        doc["rules"] = [f"MATCH,{name}"]
+    doc.pop("x-stack-custom-groups", None)
+    patch_environment(doc, env)
+    apply_groups(doc, load_custom_proxy_groups() if groups is None else groups)
+    rendered = apply_direct_rules_to_text(dump_config(doc)).encode()
     validate_rendered_config_snapshot(rendered)
     return rendered
 
@@ -2711,7 +2233,7 @@ def render_subscription_config(body: bytes, env: dict[str, str]) -> bytes:
 def write_if_changed(path: Path, content: bytes) -> bool:
     if path.exists() and path.read_bytes() == content:
         return False
-    path.write_bytes(content)
+    atomic_write(path, content)
     return True
 
 
@@ -2765,704 +2287,367 @@ def reload_mihomo(secret: str) -> None:
     )
 
 
-def sync_once(
-    *,
-    trigger: str = "manual",
-    subscription_payload: tuple[str, bytes, dict[str, str], dict[str, object]] | None = None,
-    rendered_config_payload: tuple[str, bytes] | None = None,
-) -> dict[str, object]:
-    if subscription_payload is not None and rendered_config_payload is not None:
-        raise ValueError("订阅响应和本地配置不能同时传入")
-    sync_id = f"{int(time.time() * 1000):x}-{threading.get_ident()}"
-    prior_elapsed_ms = 0
-    if subscription_payload is not None:
-        prior_elapsed_ms = int(subscription_payload[3].get("prepare_elapsed_ms") or 0)
-    operation_label = get_sync_operation_label(trigger)
-    wait_started = time.monotonic()
-    if SYNC_LOCK.locked():
-        log(f"同步 {sync_id} 等待已有任务完成 trigger={trigger}")
+class StaleRequest(ValueError):
+    pass
 
+
+# Requests can reach ThreadingHTTPServer in a different order from lock acquisition.
+# Only a successfully committed newer write invalidates an older queued request.
+REQUEST_SEQUENCE = 0
+COMMITTED_SEQUENCE = 0
+APPLIED_DIGEST = None
+
+
+@contextmanager
+def writer():
+    global REQUEST_SEQUENCE, COMMITTED_SEQUENCE
+    with STATE_LOCK:
+        REQUEST_SEQUENCE += 1
+        ticket = REQUEST_SEQUENCE
     with SYNC_LOCK:
-        wait_ms = round((time.monotonic() - wait_started) * 1000)
-        started = time.monotonic()
-        source_url = ""
-        set_state(
-            last_status="running",
-            last_error=None,
-            sync_id=sync_id,
-            sync_trigger=trigger,
-            operation_label=operation_label,
-            sync_started_at=time.time(),
-            sync_elapsed_ms=None,
-            stage_history=[],
-            stage_labels=(
-                [{"code": code, "label": label} for code, label in ACTIVE_UPDATE_STAGES]
-                if trigger == "api-update-active"
-                else []
-            ),
-        )
-        log(f"同步 {sync_id} 开始 trigger={trigger} wait_ms={wait_ms}")
+        if ticket <= COMMITTED_SEQUENCE:
+            raise StaleRequest("已有更新的操作生效，请刷新后重试")
+        yield ticket
+        COMMITTED_SEQUENCE = ticket
 
+
+def verify_controller(content: bytes, env: dict) -> None:
+    expected = parse_config(content)
+    base = get_controller_base_url(env)
+    headers = {"Authorization": f"Bearer {expected['secret']}"}
+    config = json.loads(http_request(base + "/configs", headers=headers))
+    for key in ("mixed-port", "allow-lan", "mode"):
+        if str(config.get(key)).lower() != str(expected[key]).lower():
+            raise RuntimeError(f"Mihomo 重载校验失败：{key} 不一致")
+    proxies = json.loads(http_request(base + "/proxies", headers=headers))["proxies"]
+    for node in expected.get("proxies", []):
+        if node["name"] not in proxies:
+            raise RuntimeError(f"Mihomo 重载校验失败：缺少节点 {node['name']}")
+    for group in expected["proxy-groups"]:
+        runtime = proxies.get(group["name"], {})
+        members = runtime.get("all") or []
+        if not members or (group["type"] == "select" and runtime.get("now") not in members):
+            raise RuntimeError(f"Mihomo 重载校验失败：策略组 {group['name']} 未生效")
+        if not any(group.get(k) for k in ("use", "include-all", "include-all-proxies", "include-all-providers",
+                                          "filter", "exclude-filter", "exclude-type")):
+            if set(members) != set(group.get("proxies", [])):
+                raise RuntimeError(f"Mihomo 重载校验失败：策略组 {group['name']} 成员不符")
+    match = next((r.split(",")[1].strip() for r in reversed(expected["rules"])
+                  if r.upper().startswith("MATCH,")), None)
+    if match and final_match_target(json.loads(http_request(base + "/rules", headers=headers))["rules"]) != match:
+        raise RuntimeError("Mihomo 重载校验失败：最终规则不一致")
+
+
+def restore_files(originals: dict) -> None:
+    failures = []
+    for path, original in reversed(list(originals.items())):
         try:
-            with sync_stage(sync_id, 1, "prepare", get_sync_stage_label(trigger, 1, "读取同步配置")):
-                env = load_stack_env()
-                source_url = resolve_source_url(env)
-                fetch_url = resolve_subscription_fetch_url(env)
-                rendered_cache_key = build_rendered_config_cache_key(env, source_url)
-                secret = env.get("CONTROLLER_SECRET", "123456").strip() or "123456"
-                set_state(last_source_url=fetch_url)
-                apply_custom_proxy_groups_file()
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, original)
+        except OSError as exc:
+            failures.append(str(exc))
+    if failures:
+        raise RuntimeError("回滚文件失败：" + "，".join(failures))
 
-            input_stage_label = "读取本地配置" if rendered_config_payload is not None else "下载订阅"
-            with sync_stage(
-                sync_id,
-                2,
-                "subscription",
-                get_sync_stage_label(trigger, 2, input_stage_label),
-            ) as stage_metrics:
-                if rendered_config_payload is not None:
-                    rendered_cache_source, rendered_config = rendered_config_payload
-                    subscription_body = b""
-                    subscription_headers = {}
-                    subscription_meta = {}
-                    set_sync_stage_detail(f"本地快照 {rendered_cache_source}，{len(rendered_config)} bytes")
-                elif subscription_payload is not None:
-                    prepared_url, subscription_body, subscription_headers, subscription_meta = subscription_payload
-                    configured_remote_url = env.get("SUBSCRIPTION_URL", "").strip()
-                    if prepared_url not in {fetch_url, configured_remote_url}:
-                        raise ValueError("导入订阅与当前配置来源不一致")
-                    subscription_meta = {**subscription_meta, "provided": True}
-                    fetch_elapsed_ms = int(subscription_meta.get("fetch_elapsed_ms") or 0)
-                    if fetch_elapsed_ms > 0:
-                        stage_metrics["elapsed_ms"] = fetch_elapsed_ms
-                    set_sync_stage_detail(f"本次 HTTP 响应，{len(subscription_body)} bytes")
-                else:
-                    subscription_body, subscription_headers, subscription_meta = fetch_subscription_payload(
-                        fetch_url,
-                        substore_name=(env.get("SUBSTORE_SOURCE_NAME") or "").strip() or None,
-                    )
-                    set_sync_stage_detail(
-                        f"{subscription_meta.get('transport') or '本地缓存'}"
-                        f"/{subscription_meta.get('client') or 'cache'}，{len(subscription_body)} bytes"
-                    )
-            subscription_elapsed_ms = int(stage_metrics.get("elapsed_ms") or 0)
 
-            with sync_stage(sync_id, 3, "render", get_sync_stage_label(trigger, 3, "处理订阅配置")):
-                used_cached_rendered_config = False
-                used_local_rendered_config = rendered_config_payload is not None
-                if used_local_rendered_config:
-                    patched_config = apply_custom_proxy_groups_to_text(
-                        rendered_config.decode("utf-8"),
-                        load_custom_proxy_groups(),
-                    ).encode("utf-8")
-                else:
-                    if subscription_meta.get("used_cached"):
-                        rendered_cache = load_rendered_config_cache(rendered_cache_key)
-                        if rendered_cache is not None:
-                            patched_config = apply_custom_proxy_groups_to_text(
-                                rendered_cache.decode("utf-8"),
-                                load_custom_proxy_groups(),
-                            ).encode("utf-8")
-                            used_cached_rendered_config = True
-                            log("订阅回退时已优先使用本地完整配置缓存，并重新清理自定义策略组节点引用")
-                        else:
-                            patched_config = render_subscription_config(subscription_body, env)
-                    else:
-                        patched_config = render_subscription_config(subscription_body, env)
-                patched_config = apply_direct_rules_to_text(patched_config.decode("utf-8")).encode("utf-8")
-                validate_rendered_config_snapshot(patched_config)
-                set_sync_stage_detail(f"生成配置 {len(patched_config)} bytes")
+def publish_config(env: dict, content: bytes, files: dict, *, force: bool, check=None) -> bool:
+    """Called under the writer lock. Publish metadata last, after controller readback."""
+    global APPLIED_DIGEST
+    validate_rendered_config_snapshot(content)
+    digest = hashlib.sha256(normalize_runtime_config(content)).hexdigest()
+    secret = env.get("CONTROLLER_SECRET", "").strip() or "123456"
+    originals = {}
+    reload_started = False
 
-            with sync_stage(sync_id, 4, "write-config", get_sync_stage_label(trigger, 4, "写入运行配置")):
-                ensure_generated_config_exists()
-                previous_config = GENERATED_CONFIG_FILE.read_bytes()
-                runtime_config_changed = (
-                    normalize_runtime_config(previous_config) != normalize_runtime_config(patched_config)
-                )
-                config_changed = write_if_changed(GENERATED_CONFIG_FILE, patched_config)
-                if config_changed and not runtime_config_changed:
-                    set_sync_stage_detail("订阅展示信息已更新，运行配置未变化")
-                else:
-                    set_sync_stage_detail("配置已更新" if config_changed else "配置内容未变化")
+    def replace(path, data):
+        previous = path.read_bytes() if path.exists() else None
+        if previous != data:
+            atomic_write(path, data)
+            originals[path] = previous
 
-            with sync_stage(sync_id, 5, "geoip", get_sync_stage_label(trigger, 5, "检查 GeoIP 数据")):
-                geoip_changed = ensure_rule_data_file(GEOIP_FILE, GEOIP_URL, "GeoIP")
-
-            with sync_stage(sync_id, 6, "mmdb", get_sync_stage_label(trigger, 6, "检查 MMDB 数据")):
-                mmdb_changed = ensure_rule_data_file(MMDB_FILE, MMDB_URL, "MMDB")
-
-            with sync_stage(sync_id, 7, "geosite", get_sync_stage_label(trigger, 7, "检查 GeoSite 数据")):
-                geosite_changed = ensure_rule_data_file(GEOSITE_FILE, GEOSITE_URL, "GeoSite")
-
-            with sync_stage(sync_id, 8, "cache", get_sync_stage_label(trigger, 8, "保存配置快照")):
-                if used_local_rendered_config or not subscription_meta.get("used_cached") or used_cached_rendered_config:
-                    save_rendered_config_cache(rendered_cache_key, patched_config)
-                    if not used_local_rendered_config and not subscription_meta.get("used_cached"):
-                        remote_cache_key = f"remote:{fetch_url}"
-                        if remote_cache_key != rendered_cache_key:
-                            save_rendered_config_cache(remote_cache_key, patched_config)
-                    set_sync_stage_detail("本地配置快照已保存")
-                else:
-                    set_sync_stage_detail("当前使用回退缓存，无需覆盖")
-
-            used_cached_subscription = bool(subscription_meta.get("used_cached"))
-            changed = any((runtime_config_changed, geoip_changed, mmdb_changed, geosite_changed))
-            is_local_switch = used_local_rendered_config and trigger == "api-switch-local"
-            is_active_update = trigger == "api-update-active"
-            with sync_stage(sync_id, 9, "reload", get_sync_stage_label(trigger, 9, "应用 Mihomo 配置")):
-                if changed or is_active_update:
-                    reload_mihomo(secret)
-                    if is_local_switch:
-                        message = "已切换到本地配置并通知 mihomo 热重载"
-                    elif is_active_update:
-                        message = (
-                            "订阅已更新并通知 mihomo 热重载"
-                            if config_changed
-                            else "订阅已拉取，配置内容未变化；已通知 mihomo 热重载"
-                        )
-                    else:
-                        message = "配置已更新并通知 mihomo 热重载"
-                    set_sync_stage_detail(
-                        "Mihomo 热重载完成" if changed else "配置内容未变化，Mihomo 热重载完成"
-                    )
-                else:
-                    if is_local_switch:
-                        message = "已切换到本地配置，内容未变化"
-                    elif config_changed:
-                        message = "订阅展示信息已更新，运行配置未变化；跳过重载"
-                    else:
-                        message = "配置未变化，跳过重载"
-                    set_sync_stage_detail("配置未变化，无需重载")
-
-            if used_cached_rendered_config:
-                message = f"源站不可用，已使用本地完整配置缓存；{message}"
-            elif used_cached_subscription:
-                message = f"源站不可用，已使用本地缓存配置；{message}"
-
-            with sync_stage(sync_id, 10, "metadata", get_sync_stage_label(trigger, 10, "更新订阅状态")):
-                active_name = (env.get("SUBSTORE_SOURCE_NAME") or "").strip()
-                active_kind = (env.get("SUBSTORE_SOURCE_KIND") or "sub").strip() or "sub"
-                if is_local_switch:
-                    set_sync_stage_detail("本地配置切换完成")
-                elif is_active_update:
-                    if active_name and active_kind == "sub":
-                        refresh_live_flow(active_name)
-                    if active_name and active_kind == "sub" and not used_cached_subscription:
-                        mark_subscription_updated(active_name)
-                    set_sync_stage_detail("当前订阅更新完成")
-                elif active_name:
-                    if active_kind == "sub":
-                        refresh_live_flow(active_name)
-                    if active_kind == "sub" and not used_cached_subscription:
-                        mark_subscription_updated(active_name)
-                    set_sync_stage_detail("订阅状态已更新")
-                else:
-                    mirror_source = find_substore_sub_by_url(fetch_url)
-                    direct_flow = extract_subscription_flow(subscription_headers)
-                    mirror_name = ((mirror_source or {}).get("name") or "").strip()
-                    if mirror_name and direct_flow:
-                        cache_flow_result(mirror_name, direct_flow)
-                    if mirror_name and not used_cached_subscription:
-                        mark_subscription_updated(mirror_name)
-                    set_sync_stage_detail("订阅状态已更新")
-
-            timestamp = datetime.now(LOCAL_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
-            processing_elapsed_ms = round((time.monotonic() - started) * 1000)
-            elapsed_ms = prior_elapsed_ms + processing_elapsed_ms
-            set_state(
-                last_sync_at=timestamp,
-                last_status="ok",
-                last_error=None,
-                last_source_url=fetch_url,
-                sync_elapsed_ms=elapsed_ms,
-                current_stage="complete",
-                current_stage_label=f"{operation_label}完成",
-                current_stage_detail=message,
-                current_stage_index=SYNC_STAGE_TOTAL,
-                current_stage_total=SYNC_STAGE_TOTAL,
-                current_stage_started_at=None,
-                current_stage_elapsed_ms=elapsed_ms,
-            )
-            log(f"同步 {sync_id} 完成 total_ms={elapsed_ms} message={message}")
-            return {
-                "message": message,
-                "last_sync_at": timestamp,
-                "source_url": source_url,
-                "used_cached_subscription": used_cached_subscription,
-                "used_cached_rendered_config": used_cached_rendered_config,
-                "used_local_rendered_config": used_local_rendered_config,
-                "sync_elapsed_ms": elapsed_ms,
-                "processing_elapsed_ms": processing_elapsed_ms,
-                "fetch_elapsed_ms": subscription_elapsed_ms,
-                "bytes": len(subscription_body),
-                "transport": subscription_meta.get("transport"),
-                "client": subscription_meta.get("client"),
-            }
+    with PING0_ROUTE_LOCK:
+        try:
+            if check:
+                check()
+            replace(GENERATED_CONFIG_FILE, content)
+            if force or APPLIED_DIGEST != digest:
+                reload_started = True
+                reload_mihomo(secret)
+                verify_controller(content, env)
+                if check:
+                    check()
+            for path, data in files.items():
+                replace(path, data)
+            APPLIED_DIGEST = digest
+            return reload_started
         except Exception as exc:
-            elapsed_ms = prior_elapsed_ms + round((time.monotonic() - started) * 1000)
-            error = redact_sensitive(exc)
-            set_state(last_status="error", last_error=error, sync_elapsed_ms=elapsed_ms)
-            log(f"同步 {sync_id} 失败 total_ms={elapsed_ms} error={error}")
+            APPLIED_DIGEST = None
+            try:
+                restore_files(originals)
+                if reload_started and GENERATED_CONFIG_FILE.exists():
+                    reload_mihomo(secret)
+            except Exception as rollback:
+                raise RuntimeError(f"应用失败：{exc}，回滚失败：{rollback}") from exc
             raise
 
 
-def fetch_substore_sources() -> dict[str, list[dict[str, str]]]:
-    env = load_stack_env()
-    base_url = env.get("SUBSTORE_BASE_URL", DEFAULT_SUBSTORE_BASE_URL).rstrip("/")
+def selected_source(payload: dict) -> tuple[str, str]:
+    kind = (payload.get("kind") or "sub").strip()
+    name = (payload.get("name") or "").strip()
+    if kind not in {"sub", "collection"} or not name:
+        raise ValueError("请指定有效的单条或组合订阅")
+    return kind, name
 
-    def load_list(endpoint: str, kind: str) -> list[dict[str, str]]:
-        payload = json.loads(http_request(f"{base_url}/api/{endpoint}").decode("utf-8"))
-        items = payload.get("data") or []
-        result: list[dict[str, str]] = []
-        for item in items:
-            name = (item.get("name") or "").strip()
-            if not name:
-                continue
-            result.append(
-                {
-                    "kind": kind,
-                    "name": name,
-                    "displayName": (item.get("displayName") or item.get("display-name") or "").strip(),
-                    "url": (item.get("url") or "").strip(),
-                }
-            )
+
+def source_active(env: dict, kind: str, name: str, url: str = "") -> bool:
+    if env.get("SUBSTORE_SOURCE_NAME"):
+        return (env.get("SUBSTORE_SOURCE_KIND") or "sub", env["SUBSTORE_SOURCE_NAME"]) == (kind, name)
+    return bool(url and kind == "sub" and env.get("SUBSCRIPTION_URL") == url)
+
+
+def record_flow(name: str, headers: dict) -> None:
+    try:
+        data = extract_subscription_flow(headers)
+        if data:
+            cache_flow_result(name, data)
+        else:
+            mark_subscription_updated(name)
+    except Exception as exc:
+        log(f"流量缓存更新失败：{exc}")
+
+
+def run_sync(trigger: str, payload: dict | None = None) -> dict:
+    payload = payload or {}
+    with writer() as ticket:
+        started = time.monotonic()
+        sync_id = f"{time.time_ns():x}-{ticket}"
+        set_state(sync_id=sync_id, request_id=payload.get("requestId"), sync_trigger=trigger,
+                  operation_label=get_sync_operation_label(trigger), last_status="running", last_error=None,
+                  stage_history=[], stage_labels=[], sync_started_at=time.time(), sync_elapsed_ms=None,
+                  current_stage="prepare", current_stage_index=1)
+        log(f"同步 {sync_id} 开始 trigger={trigger}")
+        try:
+            with ExitStack() as undo:
+                result = sync_locked(sync_id, trigger, payload, undo)
+                undo.pop_all()
+        except Exception as exc:
+            elapsed = round((time.monotonic() - started) * 1000)
+            set_state(last_status="error", last_error=redact_sensitive(exc), sync_elapsed_ms=elapsed)
+            log(f"同步 {sync_id} 失败 total_ms={elapsed} error={exc}")
+            raise
+        elapsed = round((time.monotonic() - started) * 1000)
+        timestamp = datetime.now(LOCAL_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+        set_state(last_sync_at=timestamp, last_status="ok", last_error=None, sync_elapsed_ms=elapsed,
+                  current_stage="complete", current_stage_label="完成", current_stage_detail=result["message"],
+                  current_stage_index=SYNC_STAGE_TOTAL, current_stage_started_at=None)
+        result.update(sync_elapsed_ms=elapsed, last_sync_at=timestamp)
+        log(f"同步 {sync_id} 完成 total_ms={elapsed} message={result['message']}")
         return result
 
-    return {
-        "subs": load_list("subs", "sub"),
-        "collections": load_list("collections", "collection"),
-    }
+
+def sync_locked(sync_id: str, trigger: str, payload: dict, undo: ExitStack) -> dict:
+    switching = trigger == "api-switch-local"
+    importing = trigger == "api-import"
+    inactive = False
+    updates = {}
+    headers = {}
+    meta = {}
+    raw = None
+    title = ""
+    created = False
+    with sync_stage(sync_id, 1, "prepare", "读取来源"):
+        initial = load_stack_env()
+        if switching or trigger == "api-update":
+            kind, name = selected_source(payload)
+            updates = source_keys(kind, name)
+        if importing:
+            url = (payload.get("url") or "").strip()
+            if urllib.parse.urlsplit(url).scheme not in ("https", "http") or not urllib.parse.urlsplit(url).hostname:
+                raise ValueError("请输入有效的订阅链接")
+            updates = source_keys(url=url)
+        env = {**initial, **updates}
+        target, version, exported = source_details(env)
+        if trigger == "api-update":
+            inactive = not source_active(initial, kind, name, target)
+            trigger = "api-update-inactive" if inactive else "api-update-active"
+            set_state(sync_trigger=trigger, operation_label="更新订阅")
+        if switching:
+            raw = read_snapshot(env, version)
+        cached = raw is not None
+
+    with sync_stage(sync_id, 2, "subscription", "读取本地快照" if cached else "下载订阅") as metrics:
+        if not cached:
+            try:
+                raw, headers, meta = fetch_subscription_payload(target, timeout=30 if importing else 60, env=env)
+            except ValueError:
+                # Only automatic refresh can retain a matching offline copy.
+                if trigger != "scheduled":
+                    raise
+                raw = read_snapshot(env, version)
+                if raw is None:
+                    raise
+                cached = True
+                meta = {"used_cached": True}
+        if importing:
+            validate_config(parse_config(raw))
+            title = extract_subscription_display_name(headers) or derive_source_display_name(target)
+            name, created = mirror_subscription(env, target, title, undo)
+            updates = source_keys("sub", name)
+            env.update(updates)
+            resolved, version, exported = source_details(env)
+            if exported:
+                raw, headers, meta = fetch_subscription_payload(resolved, env=env)
+            elif resolved != target:
+                raise StaleRequest("导入期间订阅链接已变化")
+            target = resolved
+        set_sync_stage_detail(f"{len(raw)} bytes")
+
+    def check():
+        if load_stack_env() != initial or source_details(env)[1] != version:
+            raise StaleRequest("同步期间来源或环境已变化，请重新操作")
+
+    with sync_stage(sync_id, 3, "render", "生成配置"):
+        content = render_subscription_config(raw, env, exported=exported)
+    with sync_stage(sync_id, 4, "write-config", "校验候选配置"):
+        check()
+    geo_changed = False
+    for index, (code, path, url, label) in enumerate((
+        ("geoip", GEOIP_FILE, GEOIP_URL, "GeoIP"), ("mmdb", MMDB_FILE, MMDB_URL, "MMDB"),
+        ("geosite", GEOSITE_FILE, GEOSITE_URL, "GeoSite"),
+    ), 5):
+        with sync_stage(sync_id, index, code, "检查 " + label):
+            if not inactive:
+                geo_changed |= ensure_rule_data_file(path, url, label)
+    with sync_stage(sync_id, 8, "cache", "准备订阅快照"):
+        path = snapshot_path(env)
+        files = {path: snapshot_bytes(env, version, raw)}
+        if switching or importing:
+            files[STACK_LOCAL_ENV_FILE] = env_bytes(updates)
+    with sync_stage(sync_id, 9, "reload", "更新快照" if inactive else "应用并校验 Mihomo"):
+        if inactive:
+            check()
+            atomic_write(path, files[path])
+            message = "订阅快照已更新，当前配置未切换"
+        else:
+            force = switching or importing or trigger == "api-update-active" or geo_changed
+            reloaded = publish_config(env, content, files, force=force, check=check)
+            message = "已应用并校验 Mihomo 配置" if reloaded else "运行配置未变化，跳过重载"
+            if meta.get("used_cached"):
+                message = "回源失败，使用同版本离线快照。" + message
+            set_state(last_source_url=resolve_source_url(env))
+        set_sync_stage_detail(message)
+    with sync_stage(sync_id, 10, "metadata", "更新订阅状态"):
+        name = env.get("SUBSTORE_SOURCE_NAME", "")
+        kind = env.get("SUBSTORE_SOURCE_KIND") or "sub"
+        if not cached and name and kind == "sub":
+            record_flow(name, headers)
+    return {"message": message, "applied": not inactive, "kind": kind, "name": name,
+            "display_name": title, "created": created, "source_url": resolve_source_url(env),
+            "used_local_rendered_config": cached, "bytes": len(raw),
+            "fetch_elapsed_ms": metrics["elapsed_ms"], **meta}
 
 
-def find_substore_source(kind: str, name: str) -> dict[str, str] | None:
-    sources = fetch_substore_sources()
-    items = sources["collections"] if kind == "collection" else sources["subs"]
-    return next((item for item in items if item.get("name") == name), None)
+def sync_once(*, trigger="manual") -> dict:
+    return run_sync(trigger)
 
 
-def update_inactive_source_snapshot(
-    *,
-    kind: str,
-    name: str,
-    source_url: str,
-    original_url: str,
-    env: dict[str, str],
-) -> dict[str, object]:
-    sync_id = f"{int(time.time() * 1000):x}-{threading.get_ident()}"
-    wait_started = time.monotonic()
-    if SYNC_LOCK.locked():
-        log(f"订阅更新 {sync_id} 等待已有任务完成 name={name}")
+def switch_source(payload: dict) -> dict:
+    result = run_sync("api-switch-local", payload)
+    return {"source": {"mode": "substore", **result}, "sync": result,
+            "used_local_rendered_config": result["used_local_rendered_config"]}
 
-    with SYNC_LOCK:
-        wait_ms = round((time.monotonic() - wait_started) * 1000)
-        started = time.monotonic()
-        set_state(
-            last_status="running",
-            last_error=None,
-            last_source_url=source_url,
-            sync_id=sync_id,
-            sync_trigger="api-update-inactive",
-            operation_label="刷新订阅快照",
-            sync_started_at=time.time(),
-            sync_elapsed_ms=None,
-            stage_history=[],
-            stage_labels=[{"code": code, "label": label} for code, label in UPDATE_SNAPSHOT_STAGES],
-        )
-        log(f"订阅更新 {sync_id} 开始 name={name} wait_ms={wait_ms}")
 
+def update_source_url_and_sync(payload: dict) -> dict:
+    result = run_sync("api-import", payload)
+    return {"source": {"mode": "substore", **result}, "sync": result}
+
+
+def update_source_snapshot(payload: dict) -> dict:
+    result = run_sync("api-update", payload)
+    return {**result, "sync": result}
+
+
+def remove_source(payload: dict) -> dict:
+    kind, name = selected_source(payload)
+    with writer():
+        env = load_stack_env()
+        source = next((s for s in substore_list(env, kind) if s.get("name") == name), None)
+        if not source:
+            raise ValueError("订阅来源已失效，请刷新列表")
+        url = (source.get("url") or "").strip()
+        active = source_active(env, kind, name, url)
+        path = snapshot_path({**env, **source_keys(kind, name)})
+        originals = {}
         try:
-            with sync_stage(sync_id, 1, *UPDATE_SNAPSHOT_STAGES[0]):
-                primary_cache_key = f"substore:{kind}:{name}"
-                previous_rendered = load_rendered_config_cache(primary_cache_key)
-                set_sync_stage_detail(f"{name} · {'组合订阅' if kind == 'collection' else '单条订阅'}")
-
-            with sync_stage(sync_id, 2, *UPDATE_SNAPSHOT_STAGES[1]) as stage_metrics:
-                body, headers, meta = fetch_subscription_payload(source_url, timeout=60, env=env)
-                set_sync_stage_detail(
-                    f"{meta.get('transport') or '本地缓存'}/{meta.get('client') or 'cache'}，{len(body)} bytes"
-                )
-            fetch_elapsed_ms = int(stage_metrics.get("elapsed_ms") or 0)
-
-            with sync_stage(sync_id, 3, *UPDATE_SNAPSHOT_STAGES[2]):
-                rendered = render_subscription_config(body, env)
-                set_sync_stage_detail(f"生成完整配置 {len(rendered)} bytes")
-
-            with sync_stage(sync_id, 4, *UPDATE_SNAPSHOT_STAGES[3]):
-                save_rendered_config_cache(primary_cache_key, rendered)
-                set_sync_stage_detail("列表项完整快照已保存")
-
-            with sync_stage(sync_id, 5, *UPDATE_SNAPSHOT_STAGES[4]):
-                if original_url:
-                    save_rendered_config_cache(f"remote:{original_url}", rendered)
-                    set_sync_stage_detail("原始链接完整快照已保存")
-                else:
-                    set_sync_stage_detail("组合订阅没有独立链接快照")
-
-            with sync_stage(sync_id, 6, *UPDATE_SNAPSHOT_STAGES[5]):
-                direct_flow = extract_subscription_flow(headers)
-                if kind == "sub" and direct_flow:
-                    cache_flow_result(name, direct_flow)
-                    set_sync_stage_detail("流量信息已更新")
-                else:
-                    set_sync_stage_detail("订阅响应未提供流量信息")
-
-            with sync_stage(sync_id, 7, *UPDATE_SNAPSHOT_STAGES[6]):
-                current_env = load_stack_env()
-                current_name = current_env.get("SUBSTORE_SOURCE_NAME", "").strip()
-                set_sync_stage_detail(f"当前来源仍为 {current_name or '独立订阅链接'}")
-
-            with sync_stage(sync_id, 8, *UPDATE_SNAPSHOT_STAGES[7]):
-                set_sync_stage_detail("运行配置保持不变")
-
-            with sync_stage(sync_id, 9, *UPDATE_SNAPSHOT_STAGES[8]):
-                set_sync_stage_detail("非当前订阅无需应用到 Mihomo")
-
-            config_changed = previous_rendered != rendered
-            message = (
-                "订阅快照已更新，当前配置未切换"
-                if config_changed
-                else "订阅已拉取，配置内容未变化；当前配置未切换"
-            )
-            with sync_stage(sync_id, 10, *UPDATE_SNAPSHOT_STAGES[9]):
-                set_sync_stage_detail(message)
-
-            if kind == "sub" and not meta.get("used_cached"):
-                mark_subscription_updated(name)
-
-            timestamp = datetime.now(LOCAL_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
-            elapsed_ms = round((time.monotonic() - started) * 1000)
-            set_state(
-                last_sync_at=timestamp,
-                last_status="ok",
-                last_error=None,
-                sync_elapsed_ms=elapsed_ms,
-                current_stage="complete",
-                current_stage_label="刷新订阅快照完成",
-                current_stage_detail=message,
-                current_stage_index=SYNC_STAGE_TOTAL,
-                current_stage_total=SYNC_STAGE_TOTAL,
-                current_stage_started_at=None,
-                current_stage_elapsed_ms=elapsed_ms,
-            )
-            log(f"订阅更新 {sync_id} 完成 name={name} total_ms={elapsed_ms}")
-            return {
-                "kind": kind,
-                "name": name,
-                "applied": False,
-                "fetch_elapsed_ms": fetch_elapsed_ms,
-                "bytes": len(body),
-                "transport": meta.get("transport"),
-                "client": meta.get("client"),
-                "message": message,
-                "sync": {
-                    "sync_elapsed_ms": elapsed_ms,
-                    "fetch_elapsed_ms": fetch_elapsed_ms,
-                },
-            }
-        except Exception as exc:
-            elapsed_ms = round((time.monotonic() - started) * 1000)
-            error = redact_sensitive(exc)
-            set_state(last_status="error", last_error=error, sync_elapsed_ms=elapsed_ms)
-            log(f"订阅更新 {sync_id} 失败 name={name} total_ms={elapsed_ms} error={error}")
+            if path.exists():
+                originals[path] = path.read_bytes()
+                path.unlink()
+            if active:
+                originals[STACK_LOCAL_ENV_FILE] = STACK_LOCAL_ENV_FILE.read_bytes() if STACK_LOCAL_ENV_FILE.exists() else None
+                save_stack_env(source_keys())
+            endpoint = f"{substore_url(env)}/api/{kind}/{urllib.parse.quote(name, safe='')}"
+            http_request(endpoint, method="DELETE", timeout=30)
+        except Exception:
+            restore_files(originals)
             raise
+        if active:
+            set_state(last_status="idle", last_source_url=None, last_error=None, current_stage=None)
+        return {"kind": kind, "name": name, "active_cleared": active}
 
-
-def update_source_snapshot(payload: dict[str, str], *, track_progress: bool = True) -> dict[str, object]:
-    kind = (payload.get("kind") or "sub").strip()
-    name = (payload.get("name") or "").strip()
-    if kind not in {"sub", "collection"}:
-        raise ValueError("kind 只能是 sub 或 collection")
-    if not name:
-        raise ValueError("name 不能为空")
-
-    source = find_substore_source(kind, name)
-    if source is None:
-        raise ValueError(f"订阅来源不存在：{name}")
-
-    env = load_stack_env()
-    source_url = (source.get("url") or "").strip()
-    if not source_url:
-        candidate_env = dict(env)
-        candidate_env.update(
-            {
-                "SUBSTORE_SOURCE_KIND": kind,
-                "SUBSTORE_SOURCE_NAME": name,
-            }
-        )
-        source_url = resolve_source_url(candidate_env)
-
-    original_url = (source.get("url") or "").strip()
-    if not track_progress:
-        started = time.monotonic()
-        body, headers, meta = fetch_subscription_payload(source_url, timeout=60, env=env)
-        fetch_elapsed_ms = round((time.monotonic() - started) * 1000)
-        rendered = render_subscription_config(body, env)
-        previous_rendered = load_rendered_config_cache(f"substore:{kind}:{name}")
-        save_rendered_config_cache(f"substore:{kind}:{name}", rendered)
-        if original_url:
-            save_rendered_config_cache(f"remote:{original_url}", rendered)
-        if kind == "sub" and not meta.get("used_cached"):
-            mark_subscription_updated(name)
-        direct_flow = extract_subscription_flow(headers)
-        if kind == "sub" and direct_flow:
-            cache_flow_result(name, direct_flow)
-        return {
-            "kind": kind,
-            "name": name,
-            "applied": False,
-            "fetch_elapsed_ms": fetch_elapsed_ms,
-            "bytes": len(body),
-            "transport": meta.get("transport"),
-            "client": meta.get("client"),
-            "message": (
-                "订阅快照已准备，配置内容已变化"
-                if previous_rendered != rendered
-                else "订阅已拉取，配置内容未变化"
-            ),
-            "sync": None,
-        }
-
-    active_name = env.get("SUBSTORE_SOURCE_NAME", "").strip()
-    active_kind = env.get("SUBSTORE_SOURCE_KIND", "sub").strip() or "sub"
-    active_remote_url = env.get("SUBSCRIPTION_URL", "").strip()
-    is_active = (active_name == name and active_kind == kind) or (
-        not active_name and bool(original_url) and active_remote_url == original_url
-    )
-    if is_active:
-        sync_result = sync_once(
-            trigger="api-update-active",
-        )
-        return {
-            "kind": kind,
-            "name": name,
-            "applied": True,
-            "fetch_elapsed_ms": sync_result.get("fetch_elapsed_ms"),
-            "bytes": sync_result.get("bytes"),
-            "transport": sync_result.get("transport"),
-            "client": sync_result.get("client"),
-            "message": sync_result.get("message") or "订阅已更新并应用",
-            "sync": sync_result,
-        }
-
-    return update_inactive_source_snapshot(
-        kind=kind,
-        name=name,
-        source_url=source_url,
-        original_url=original_url,
-        env=env,
-    )
-
-
-def switch_source(payload: dict[str, str]) -> dict[str, object]:
-    kind = (payload.get("kind") or "sub").strip()
-    name = (payload.get("name") or "").strip()
-    if kind not in {"sub", "collection"}:
-        raise ValueError("kind 只能是 sub 或 collection")
-    if not name:
-        raise ValueError("name 不能为空")
-
-    source = find_substore_source(kind, name)
-    if source is None:
-        raise ValueError(f"订阅来源不存在：{name}")
-    source_url = (source.get("url") or "").strip()
-    rendered_config = load_source_rendered_config(kind, name, source_url)
-
-    if rendered_config is None:
-        update_source_snapshot({"kind": kind, "name": name}, track_progress=False)
-        rendered_config = load_source_rendered_config(kind, name, source_url)
-    if rendered_config is None:
-        raise ValueError(f"订阅 {name} 没有可用的完整配置快照")
-
-    source_result = update_source({"mode": "substore", "kind": kind, "name": name})
-    sync_result = sync_once(
-        trigger="api-switch-local",
-        rendered_config_payload=rendered_config,
-    )
-    return {
-        "source": source_result,
-        "sync": sync_result,
-        "used_local_rendered_config": True,
-    }
-
-
-def update_source(payload: dict[str, str]) -> dict[str, str]:
-    mode = (payload.get("mode") or "substore").strip()
-    updates: dict[str, str]
-    env = load_stack_env()
-    if mode == "remote":
-        candidate_env = dict(env)
-        candidate_env.update(
-            {
-                "SUBSTORE_SOURCE_KIND": "",
-                "SUBSTORE_SOURCE_NAME": "",
-            }
-        )
-        candidate_url = resolve_source_url(candidate_env)
-        try:
-            fetch_subscription_content(candidate_url, timeout=30)
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError(f"远程订阅不可用，未启用：{exc}") from exc
-        updates = {
-            "SUBSTORE_SOURCE_KIND": "",
-            "SUBSTORE_SOURCE_NAME": "",
-        }
-    else:
-        kind = (payload.get("kind") or "sub").strip()
-        name = (payload.get("name") or "").strip()
-        if kind not in {"sub", "collection"}:
-            raise ValueError("kind 只能是 sub 或 collection")
-        if not name:
-            raise ValueError("name 不能为空")
-        updates = {
-            "SUBSTORE_SOURCE_KIND": kind,
-            "SUBSTORE_SOURCE_NAME": name,
-        }
-
-    save_stack_env(updates)
-    env = load_stack_env()
-    return {
-        "mode": "substore" if env.get("SUBSTORE_SOURCE_NAME", "").strip() else "remote",
-        "kind": env.get("SUBSTORE_SOURCE_KIND", ""),
-        "name": env.get("SUBSTORE_SOURCE_NAME", ""),
-        "source_url": resolve_source_url(env),
-    }
-
-
-def prepare_source_url(
-    payload: dict[str, str],
-) -> tuple[dict[str, object], tuple[str, bytes, dict[str, str], dict[str, object]]]:
-    source_url = (payload.get("url") or "").strip()
-    if not source_url:
-        raise ValueError("订阅链接不能为空")
-
-    operation_id = f"{int(time.time() * 1000):x}-{threading.get_ident()}"
-    source_host = urllib.parse.urlparse(source_url).hostname or "unknown"
-    operation_started = time.monotonic()
-    log(f"来源导入 {operation_id} 开始 host={source_host}")
-    env = load_stack_env()
-    try:
-        stage_started = time.monotonic()
-        subscription_body, subscription_headers, subscription_meta = fetch_subscription_payload(
-            source_url,
-            timeout=30,
-            env=env,
-        )
-        fetch_elapsed_ms = round((time.monotonic() - stage_started) * 1000)
-        subscription_meta = {**subscription_meta, "fetch_elapsed_ms": fetch_elapsed_ms}
-        display_name = extract_subscription_display_name(subscription_headers) or derive_source_display_name(source_url)
-        log(
-            f"来源导入 {operation_id} 验证订阅完成 elapsed_ms={fetch_elapsed_ms} "
-            f"bytes={len(subscription_body)} transport={subscription_meta.get('transport')} "
-            f"client={subscription_meta.get('client')}"
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"远程订阅不可用，当前配置保持不变：{exc}") from exc
-
-    auto_source: dict[str, str] | None = None
-    try:
-        stage_started = time.monotonic()
-        auto_source = ensure_auto_remote_source(source_url, env, display_name)
-        log(
-            f"来源导入 {operation_id} 更新 Sub-Store 镜像完成 elapsed_ms="
-            f"{round((time.monotonic() - stage_started) * 1000)}"
-        )
-    except Exception as exc:  # noqa: BLE001
-        log(f"创建 Sub-Store 镜像来源失败，已忽略：{exc}")
-
-    active_source_name = ((auto_source or {}).get("name") or "").strip()
-    save_stack_env(
-        {
-            "SUBSCRIPTION_URL": source_url,
-            "SUBSTORE_SOURCE_KIND": "sub" if active_source_name else "",
-            "SUBSTORE_SOURCE_NAME": active_source_name,
-        }
-    )
-    current_env = load_stack_env()
-    prepare_elapsed_ms = round((time.monotonic() - operation_started) * 1000)
-    subscription_meta = {**subscription_meta, "prepare_elapsed_ms": prepare_elapsed_ms}
-    log(
-        f"来源导入 {operation_id} 完成 host={source_host} total_ms="
-        f"{prepare_elapsed_ms}"
-    )
-    result = {
-        "mode": "substore" if active_source_name else "remote",
-        "kind": "sub" if active_source_name else "",
-        "name": active_source_name,
-        "display_name": (auto_source or {}).get("displayName") or display_name,
-        "created": (auto_source or {}).get("created") == "true",
-        "source_url": resolve_source_url(current_env),
-    }
-    prepared_subscription = (source_url, subscription_body, subscription_headers, subscription_meta)
-    return result, prepared_subscription
-
-
-def update_source_url(payload: dict[str, str]) -> dict[str, object]:
-    result, _ = prepare_source_url(payload)
-    return result
-
-
-def update_source_url_and_sync(payload: dict[str, str]) -> dict[str, object]:
-    source_result, prepared_subscription = prepare_source_url(payload)
-    sync_result = sync_once(
-        trigger="api-import",
-        subscription_payload=prepared_subscription,
-    )
-    return {
-        "source": source_result,
-        "sync": sync_result,
-    }
-
-
-def remove_source(payload: dict[str, str]) -> dict[str, str]:
-    kind = (payload.get("kind") or "sub").strip()
-    name = (payload.get("name") or "").strip()
-    if kind not in {"sub", "collection"}:
-        raise ValueError("kind 只能是 sub 或 collection")
-    if not name:
-        raise ValueError("name 不能为空")
-    source = find_substore_source(kind, name)
-    result = delete_substore_source(kind, name)
-    delete_rendered_config_cache(f"substore:{kind}:{name}")
-    source_url = ((source or {}).get("url") or "").strip()
-    if source_url:
-        delete_rendered_config_cache(f"remote:{source_url}")
-    return result
 
 def get_custom_proxy_groups_payload() -> dict:
     return {"groups": load_custom_proxy_groups()}
 
-def apply_custom_proxy_groups_and_reload() -> dict:
-    env = load_stack_env()
-    secret = env.get("CONTROLLER_SECRET", "123456").strip() or "123456"
-    changed = apply_custom_proxy_groups_file()
-    reload_mihomo(secret)
-    return {"changed": changed, "groups": load_custom_proxy_groups()}
+
+def change_custom_group(payload: dict, *, delete: bool) -> dict:
+    with writer():
+        env = load_stack_env()
+        current = GENERATED_CONFIG_FILE.read_bytes()
+        doc = without_overrides(current.decode())
+        groups = load_custom_proxy_groups()
+        name = str(payload.get("name") or "").strip()
+        updated = [g for g in groups if g["name"] != name]
+        if delete:
+            if len(updated) == len(groups):
+                raise ValueError(f"自定义策略组不存在：{name}")
+        else:
+            group = validate_custom_proxy_group(payload, existing_custom_names={g["name"] for g in groups},
+                                                native_names={g["name"] for g in doc["proxy-groups"]})
+            updated.append(group)
+        rendered = render_subscription_config(dump_config(doc).encode(), env, groups=updated)
+        if not delete and name not in parse_config(rendered).get("x-stack-custom-groups", []):
+            raise ValueError("当前订阅中没有该组的可用节点")
+        files = {CUSTOM_PROXY_GROUPS_FILE: json.dumps({"groups": updated}, ensure_ascii=False, indent=2).encode()}
+        publish_config(env, rendered, files, force=True)
+        return {"changed": current != rendered, "groups": updated}
+
 
 def save_custom_proxy_group(payload: dict) -> dict:
-    ensure_generated_config_exists()
-    current_text = GENERATED_CONFIG_FILE.read_text(encoding="utf-8") if GENERATED_CONFIG_FILE.exists() else ""
-    groups = load_custom_proxy_groups()
-    existing_custom_names = {str(group.get("name") or "").strip() for group in groups}
-    group = validate_custom_proxy_group(
-        payload,
-        existing_custom_names=existing_custom_names,
-        native_names=native_proxy_group_names(current_text),
-    )
-    next_groups = [item for item in groups if item.get("name") != group["name"]]
-    next_groups.append(group)
-    save_custom_proxy_groups(next_groups)
-    return apply_custom_proxy_groups_and_reload()
+    return change_custom_group(payload, delete=False)
+
 
 def delete_custom_proxy_group(payload: dict) -> dict:
-    name = str(payload.get("name") or "").strip()
-    if not name:
-        raise ValueError("策略组名称不能为空")
-    groups = load_custom_proxy_groups()
-    next_groups = [item for item in groups if item.get("name") != name]
-    if len(next_groups) == len(groups):
-        raise ValueError(f"自定义策略组不存在：{name}")
-    save_custom_proxy_groups(next_groups)
-    return apply_custom_proxy_groups_and_reload()
+    return change_custom_group(payload, delete=True)
+
+
+def wait_for_substore(env: dict) -> None:
+    # Check the service directly before touching the panel reverse proxy.
+    internal = env.get("SUBSTORE_INTERNAL_URL")
+    if not internal and substore_url(env) == DEFAULT_SUBSTORE_BASE_URL:
+        internal = DEFAULT_SUBSTORE_INTERNAL_URL
+    probe = {**env, "SUBSTORE_BASE_URL": internal} if internal else env
+    for attempt in range(30):
+        try:
+            substore_list(probe, "sub", timeout=2)
+            if substore_url(probe) != substore_url(env):
+                substore_list(env, "sub", timeout=2)
+            return
+        except (OSError, ValueError, http.client.HTTPException):
+            if attempt == 29:
+                raise RuntimeError("Sub-Store 启动超时，请检查服务状态")
+            time.sleep(1)
 
 
 class SyncHandler(BaseHTTPRequestHandler):
@@ -3700,7 +2885,7 @@ class SyncHandler(BaseHTTPRequestHandler):
 
             if self.path == "/source":
                 payload = self._read_json()
-                result = update_source(payload)
+                result = switch_source(payload)["source"]
                 self._send_json(200, {"status": "success", "data": result})
                 return
 
@@ -3718,7 +2903,7 @@ class SyncHandler(BaseHTTPRequestHandler):
 
             if self.path == "/source-url":
                 payload = self._read_json()
-                result = update_source_url(payload)
+                result = update_source_url_and_sync(payload)["source"]
                 self._send_json(200, {"status": "success", "data": result})
                 return
 
@@ -3747,13 +2932,13 @@ class SyncHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(404, {"status": "error", "message": "Not Found"})
+        except StaleRequest as exc:
+            self._send_json(409, {"status": "error", "message": str(exc)})
         except ValueError as exc:
             error = redact_sensitive(exc)
-            set_state(last_status="error", last_error=error)
             self._send_json(400, {"status": "error", "message": error})
         except Exception as exc:  # noqa: BLE001
             error = redact_sensitive(exc)
-            set_state(last_status="error", last_error=error)
             self._send_json(500, {"status": "error", "message": error})
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
@@ -3762,20 +2947,26 @@ class SyncHandler(BaseHTTPRequestHandler):
 
 def loop_sync() -> None:
     idle_logged = False
+    ready = False
     while True:
         env = load_stack_env()
         if not resolve_source_url(env, allow_empty=True):
             if not idle_logged:
                 log("尚未配置订阅来源，等待用户在面板中填写订阅链接")
                 idle_logged = True
-            set_state(last_status="idle", last_error=None)
         else:
             idle_logged = False
             try:
+                if not ready and env.get("SUBSTORE_SOURCE_NAME"):
+                    wait_for_substore(env)
+                    ready = True
                 sync_once(trigger="scheduled")
             except Exception as exc:  # noqa: BLE001
                 error = redact_sensitive(exc)
-                set_state(last_status="error", last_error=error)
+                if not ready and env.get("SUBSTORE_SOURCE_NAME"):
+                    with STATE_LOCK:
+                        if STATE["last_status"] == "idle":
+                            STATE.update(last_status="error", last_error=error)
                 log(f"同步失败: {error}")
 
         env = load_stack_env()
