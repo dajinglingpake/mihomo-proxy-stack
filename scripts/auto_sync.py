@@ -904,7 +904,8 @@ def build_subscription_request_headers(profile: str = "clash.meta") -> dict[str,
 def validate_subscription_response(body: bytes, headers: dict[str, str]) -> None:
     if not body.strip():
         raise ValueError("订阅返回空内容")
-    if body.lstrip().startswith(b"<") or "text/html" in headers.get("content-type", "").lower():
+    # Some subscription servers serve valid YAML as text/html. Verify the body itself.
+    if body.lstrip().startswith(b"<"):
         raise ValueError("订阅返回 HTML 页面")
     validate_config(parse_config(body), nodes_only=True)
 

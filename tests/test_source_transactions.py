@@ -418,3 +418,10 @@ class SourceTransactions(unittest.TestCase):
         with patch.object(sync.os, "replace", side_effect=OSError("busy")), self.assertRaises(OSError):
             sync.save_stack_env(sync.source_keys())
         self.assertEqual(self.files(), before)
+
+    def test_mislabeled_yaml_is_accepted_but_html_and_invalid_data_are_not(self):
+        headers = {"content-type": "text/html; charset=UTF-8"}
+        sync.validate_subscription_response(document(), headers)
+        for body in (b"  <!DOCTYPE html><html>blocked</html>", b"not YAML", b"proxies: []"):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                sync.validate_subscription_response(body, headers)
