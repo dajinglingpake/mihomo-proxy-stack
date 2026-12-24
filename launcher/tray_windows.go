@@ -17,16 +17,24 @@ const (
 	wmLButtonUp   = 0x0202
 	wmLButtonDbl  = 0x0203
 	wmRButtonUp   = 0x0205
-	nimAdd        = 0x00000000
-	nimDelete     = 0x00000002
-	nifMessage    = 0x00000001
-	nifIcon       = 0x00000002
-	nifTip        = 0x00000004
+	nimAdd         = 0x00000000
+	nimModify      = 0x00000001
+	nimDelete      = 0x00000002
+	nifMessage     = 0x00000001
+	nifIcon        = 0x00000002
+	nifTip         = 0x00000004
+	nifInfo        = 0x00000010
+	niifInfo       = 0x00000001
 	mfString      = 0x00000000
 	mfSeparator   = 0x00000800
 	tpmBottomAlign = 0x0020
 	tpmRightButton = 0x0002
 	idiApplication = 32512
+	imageIcon      = 1
+	lrDefaultColor = 0x00000000
+	smCxSmIcon     = 49
+	smCySmIcon     = 50
+	appIconResID   = 1
 
 	menuOpenPanel   = 1001
 	menuOpenConfig  = 1002
@@ -52,13 +60,11 @@ var (
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
 	procSetForegroundWin   = user32.NewProc("SetForegroundWindow")
 	procLoadIconW          = user32.NewProc("LoadIconW")
+	procLoadImageW         = user32.NewProc("LoadImageW")
+	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
 	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
 	procDestroyWindow      = user32.NewProc("DestroyWindow")
-	procCreateIconIndirect = user32.NewProc("CreateIconIndirect")
 	procDestroyIcon        = user32.NewProc("DestroyIcon")
-	gdi32                  = syscall.NewLazyDLL("gdi32.dll")
-	procCreateBitmap       = gdi32.NewProc("CreateBitmap")
-	procDeleteObject       = gdi32.NewProc("DeleteObject")
 )
 
 type point struct {
@@ -108,14 +114,6 @@ type notifyIconDataW struct {
 	HBalloonIcon     uintptr
 }
 
-type iconInfo struct {
-	FIcon    int32
-	XHotspot uint32
-	YHotspot uint32
-	HbmMask  uintptr
-	HbmColor uintptr
-}
-
 var trayCallbacks struct {
 	hwnd        uintptr
 	onOpenPanel func()
@@ -125,58 +123,26 @@ var trayCallbacks struct {
 	onExit      func()
 }
 
-func buildTrayIcon() (uintptr, bool) {
-	const size = 32
-	pixels := make([]uint32, size*size)
-	// Draw a crisp teal rounded square with a simple white diamond/globe mark.
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			dx := float64(x) - 15.5
-			dy := float64(y) - 15.5
-			ax := dx
-			if ax < 0 {
-				ax = -ax
-			}
-			ay := dy
-			if ay < 0 {
-				ay = -ay
-			}
-			// Rounded square SDF
-			inSquare := ax <= 13.5 && ay <= 13.5 && !((ax > 9.5 && ay > 9.5) && (ax-9.5)*(ax-9.5)+(ay-9.5)*(ay-9.5) > 16.0)
-			if !inSquare {
-				pixels[y*size+x] = 0x00000000
-				continue
-			}
-			color := uint32(0xFF1F7A57) // ARGB teal
-			dist := ax + ay
-			if (dist >= 6.5 && dist <= 9.0) || (ax <= 1.2 && ay <= 8.0) || (ay <= 1.2 && ax <= 8.0) {
-				color = 0xFFFFFFFF
-			}
-			pixels[y*size+x] = color
-		}
+func loadEmbeddedTrayIcon(hInst uintptr) (uintptr, bool) {
+	cx, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+	cy, _, _ := procGetSystemMetrics.Call(smCySmIcon)
+	if cx == 0 {
+		cx = 16
 	}
-	mask := make([]byte, (size/8)*size)
-	hColor, _, _ := procCreateBitmap.Call(size, size, 1, 32, uintptr(unsafe.Pointer(&pixels[0])))
-	hMask, _, _ := procCreateBitmap.Call(size, size, 1, 1, uintptr(unsafe.Pointer(&mask[0])))
-	if hColor == 0 || hMask == 0 {
-		if hColor != 0 {
-			_, _, _ = procDeleteObject.Call(hColor)
-		}
-		if hMask != 0 {
-			_, _, _ = procDeleteObject.Call(hMask)
-		}
-		icon, _, _ := procLoadIconW.Call(0, idiApplication)
-		return icon, false
+	if cy == 0 {
+		cy = 16
 	}
-	info := iconInfo{FIcon: 1, HbmMask: hMask, HbmColor: hColor}
-	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&info)))
-	_, _, _ = procDeleteObject.Call(hColor)
-	_, _, _ = procDeleteObject.Call(hMask)
-	if hIcon == 0 {
-		icon, _, _ := procLoadIconW.Call(0, idiApplication)
-		return icon, false
+	hIcon, _, _ := procLoadImageW.Call(hInst, uintptr(appIconResID), imageIcon, cx, cy, lrDefaultColor)
+	if hIcon != 0 {
+		return hIcon, true
 	}
-	return hIcon, true
+	// Fallback to shared default icon resource
+	fallback, _, _ := procLoadIconW.Call(hInst, uintptr(appIconResID))
+	if fallback != 0 {
+		return fallback, false
+	}
+	icon, _, _ := procLoadIconW.Call(0, idiApplication)
+	return icon, false
 }
 
 func showTrayMenu(hwnd uintptr) {
@@ -249,7 +215,36 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
-func runTrayLoop(title string, onOpenPanel, onOpenCfg, onOpenLogs, onRestart, onExit func()) {
+func updateTrayTooltip(tip string, balloonTitle string, balloonMsg string) {
+	hwnd := trayCallbacks.hwnd
+	if hwnd == 0 {
+		return
+	}
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = hwnd
+	nid.UID = 1
+	nid.UFlags = nifTip
+	t, _ := syscall.UTF16FromString(tip)
+	copy(nid.SzTip[:], t)
+	if balloonMsg != "" {
+		nid.UFlags |= nifInfo
+		nid.DwInfoFlags = niifInfo
+		bt, _ := syscall.UTF16FromString(balloonTitle)
+		bm, _ := syscall.UTF16FromString(balloonMsg)
+		copy(nid.SzInfoTitle[:], bt)
+		copy(nid.SzInfo[:], bm)
+	}
+	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+func requestTrayQuit() {
+	if trayCallbacks.hwnd != 0 {
+		_, _, _ = procDestroyWindow.Call(trayCallbacks.hwnd)
+	}
+}
+
+func runTrayLoop(title string, onReady, onOpenPanel, onOpenCfg, onOpenLogs, onRestart, onExit func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -290,7 +285,7 @@ func runTrayLoop(title string, onOpenPanel, onOpenCfg, onOpenLogs, onRestart, on
 	}
 	trayCallbacks.hwnd = hwnd
 
-	hIcon, customIcon := buildTrayIcon()
+	hIcon, customIcon := loadEmbeddedTrayIcon(hInst)
 	var nid notifyIconDataW
 	nid.CbSize = uint32(unsafe.Sizeof(nid))
 	nid.HWnd = hwnd
@@ -308,6 +303,10 @@ func runTrayLoop(title string, onOpenPanel, onOpenCfg, onOpenLogs, onRestart, on
 			_, _, _ = procDestroyIcon.Call(hIcon)
 		}
 	}()
+
+	if onReady != nil {
+		go onReady()
+	}
 
 	var m msg
 	for {

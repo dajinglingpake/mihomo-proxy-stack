@@ -37,12 +37,12 @@ jobs:
       - name: Validate Docker Compose config
         run: docker compose config >/dev/null
 
-      - name: Build Windows portable package
+      - name: Build Windows single-file exe
         run: bash scripts/build-windows-portable.sh
 
-      - name: Upload Windows portable archive
+      - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: MihomoStack-windows-amd64
-          path: dist/MihomoStack-windows-amd64-*.zip
+          path: dist/MihomoStack.exe
           if-no-files-found: error

@@ -152,20 +152,21 @@ http://<你的主机IP>:3001/manage-api/proxy.pac
 需要使用手机能访问的主机 IP 或域名，不能填写 `localhost`。
 这只能绕过代理；如果同一 Wi-Fi 在关闭代理后仍无法访问，仍需检查该网络或手机的 DNS 等设置。
 
-## Windows 绿色便携版（免 Docker）
+## Windows 单文件版（免 Docker）
 
-项目支持打包为 Windows x64 绿色便携包（单启动器 `MihomoStack.exe` + 便携运行时），在无 Python / Node / Docker 的 Windows 电脑上解压双击即可使用：
+项目支持打包为**真正的单文件** `MihomoStack.exe`（Windows x64），直接放桌面双击即可运行，无需在旁边放任何配套文件夹，也无需安装 Python / Node / Docker：
 
-- 内置组件：Go 启动器（无黑框 + 系统托盘 + Windows Job Object 退出自动清理子进程 + 本地反代，完整兼容 `/backend/` WebSocket、`/manage-api/` 和 `/substore/` 路径重写）、官方 `mihomo.exe`、精简便携 `python.exe`（共用同一份 `scripts/auto_sync.py`）、精简便携 `node.exe` + Sub-Store、已注入补丁的 MetaCubeXD 静态前端与 Geo 数据。
-- 使用方式：完整解压 `dist/MihomoStack-windows-amd64-*.zip` 到本地目录后，双击 `MihomoStack.exe`，程序会在系统托盘驻留并自动打开 `http://127.0.0.1:3001`。默认仅监听 `127.0.0.1` 以避免防火墙弹窗；如需局域网/手机接入，可在 `config\stack.local.env` 中设置 `LISTEN_HOST="0.0.0.0"`、`MIHOMO_ALLOW_LAN="true"`、`MIHOMO_BIND_ADDRESS="*"`、`CONTROLLER_ADDR="0.0.0.0:19090"` 后通过托盘菜单重启。
+- 内置组件：Go 启动器（无黑框 + 系统托盘 + Windows Job Object 退出自动清理子进程 + 单实例互斥 + 本地反代，完整兼容 `/backend/` WebSocket、`/manage-api/` 和 `/substore/` 路径重写），以及内嵌压缩包 overlay 中的官方 `mihomo.exe`、精简便携 `python.exe`（共用同一份 `scripts/auto_sync.py`）、精简便携 `node.exe` + Sub-Store、已注入补丁的 MetaCubeXD 静态前端与 Geo 数据。
+- 首次运行与升级：双击后先亮出系统托盘图标并静默释放运行时到 `%LocalAppData%\MihomoStack`，之后每次双击直接复用秒开；替换为新版 `MihomoStack.exe` 时会自动校验 SHA-256 指纹并原子更新运行时与默认模板，**严禁覆盖** `config\stack.local.env`、`config\proxy-group-overrides.local.json`、`config\generated.yaml`、`config\*.local.*`、`sub-store-data\`、`logs\` 等个人配置与数据。若同目录已有完整 `bin\mihomo.exe` 与 `scripts\auto_sync.py`，则自动切换为便携目录模式。
+- 默认仅监听 `127.0.0.1` 以避免防火墙弹窗；如需局域网/手机接入，可在托盘右键「打开配置目录」后，在 `stack.local.env` 中设置 `LISTEN_HOST="0.0.0.0"`、`MIHOMO_ALLOW_LAN="true"`、`MIHOMO_BIND_ADDRESS="*"`、`CONTROLLER_ADDR="0.0.0.0:19090"` 并通过托盘菜单重启。
 - 本地构建：
 
 ```bash
 bash scripts/build-windows-portable.sh
 ```
 
-- 产物输出到 `dist/MihomoStack-windows-amd64-<版本>.zip`（构建脚本会自动校验并排除所有 `*.local.*`、`.env`、缓存与运行期配置）。
-- 仓库同时提供了 GitHub Actions 打包工作流 `.github/workflows/build-windows.yml`，支持手动触发或推送 `v*` 标签自动产出便携包。
+- 默认产物为 `dist/MihomoStack.exe`（构建脚本会自动校验内嵌 SHA-256 并排除所有 `*.local.*`、`.env`、缓存与运行期配置）；如需同时生成绿色目录压缩包，可加 `BUILD_PORTABLE_ZIP=1`。
+- 仓库同时提供了 GitHub Actions 打包工作流 `.github/workflows/build-windows.yml`，支持手动触发或推送 `v*` 标签自动产出 `dist/MihomoStack.exe`。
 
 ## 默认端口
 
