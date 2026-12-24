@@ -32,7 +32,6 @@ CONFIG_HELPER_CACHE_BUST="${CONFIG_HELPER_CACHE_BUST:-$(default_cache_bust)}"
 MIHOMO_SYNC_VERSION="${MIHOMO_SYNC_VERSION:-local}"
 METACUBEXD_IMAGE="mihomo-metacubexd:$METACUBEXD_VERSION"
 MIHOMO_SYNC_IMAGE="mihomo-sync:$MIHOMO_SYNC_VERSION"
-PING0_BROWSER_IMAGE="mihomo-ping0-browser:${PING0_BROWSER_VERSION:-local}"
 REMOTE_IMAGE_TAR="${REMOTE_IMAGE_TAR:-$REMOTE_DIR/.mihomo-project-images.tar}"
 EXTERNAL_IMAGES=(
   "metacubex/mihomo:v1.19.34"
@@ -112,11 +111,11 @@ check_docker_arch() {
 }
 
 build_project_images() {
-  docker compose build --pull metacubexd mihomo-sync ping0-browser
+  docker compose build --pull metacubexd mihomo-sync
 }
 
 load_images_remote() {
-  docker save "$METACUBEXD_IMAGE" "$MIHOMO_SYNC_IMAGE" "$PING0_BROWSER_IMAGE" "${EXTERNAL_IMAGES[@]}" | ssh_remote "cat > $(shell_quote "$REMOTE_IMAGE_TAR")"
+  docker save "$METACUBEXD_IMAGE" "$MIHOMO_SYNC_IMAGE" "${EXTERNAL_IMAGES[@]}" | ssh_remote "cat > $(shell_quote "$REMOTE_IMAGE_TAR")"
   sudo_remote "docker load -i $(shell_quote "$REMOTE_IMAGE_TAR") && rm -f $(shell_quote "$REMOTE_IMAGE_TAR")"
 }
 

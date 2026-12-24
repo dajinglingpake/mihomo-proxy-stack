@@ -1,0 +1,48 @@
+name: Build Windows Portable
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows-portable:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run launcher unit tests
+        working-directory: launcher
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Run Python unit tests
+        run: |
+          python3 -m pip install --no-cache-dir requests==2.34.2
+          python3 -m unittest discover -s tests -v
+
+      - name: Validate Docker Compose config
+        run: docker compose config >/dev/null
+
+      - name: Build Windows portable package
+        run: bash scripts/build-windows-portable.sh
+
+      - name: Upload Windows portable archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: MihomoStack-windows-amd64
+          path: dist/MihomoStack-windows-amd64-*.zip
+          if-no-files-found: error

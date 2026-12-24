@@ -18,14 +18,14 @@ import urllib.request
 import urllib.error
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from email.utils import collapse_rfc2231_value
 from html import unescape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
@@ -51,9 +51,11 @@ DIRECT_RULES_FILE = CONFIG_DIR / "direct-rules.list"
 GEOIP_URL = "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"
 MMDB_URL = "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb"
 GEOSITE_URL = "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
-MIHOMO_CONFIG_PATH = "/root/.config/mihomo/generated.yaml"
-SYNC_API_PORT = 3010
+MIHOMO_CONFIG_PATH = os.environ.get("MIHOMO_CONFIG_PATH", "").strip() or str(GENERATED_CONFIG_FILE)
+SYNC_API_PORT = int(os.environ.get("SYNC_API_PORT", "3010").strip() or "3010")
+SYNC_BIND_HOST = os.environ.get("SYNC_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
 DEFAULT_SUBSTORE_BASE_URL = "http://127.0.0.1:3001/substore"
+DEFAULT_SUBSTORE_INTERNAL_URL = "http://127.0.0.1:3002"
 DEFAULT_MIHOMO_PROXY_HOST = "127.0.0.1"
 DEFAULT_MIHOMO_PROXY_PORT = "7890"
 PING0_IP_URL = "https://ipv4.ping0.cc/"
@@ -73,10 +75,7 @@ PING0_FALLBACK_URL = "http://ip-api.com/json/{ip}?fields=status,message,countryC
 DEFAULT_PING0_FALLBACK_SOURCE = "ip-api"
 # 降级结果的缓存时间：比正常结果短得多，ping0 恢复后会自动换回真实风控值
 PING0_DEGRADED_CACHE_TTL_SECONDS = 600
-DEFAULT_PING0_BROWSER_URL = "http://127.0.0.1:3021"
-# 浏览器要启动 Chromium 再等页面数据，单次请求给足时间
-PING0_BROWSER_TIMEOUT_SECONDS = 120
-# 同一个出口 IP 的纯净度结果可以复用：既省一次浏览器启动，也少触发 Cloudflare
+# 同一个出口 IP 的纯净度结果可以复用，少触发 Cloudflare
 # 直连链路也要节流：密集请求会把整段出口打成高风险，之后连一次都过不去
 DEFAULT_PING0_MIN_INTERVAL_SECONDS = 2.0
 DEFAULT_PING0_AUTO_RETRY = 1
@@ -106,7 +105,10 @@ DEFAULT_SUBSTORE_PROCESS = [
         },
     }
 ]
-LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
+try:
+    LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    LOCAL_TIMEZONE = timezone(timedelta(hours=8))
 ACTIVE_UPDATE_STAGES = [
     ("prepare", "读取当前订阅"),
     ("subscription", "下载最新订阅"),
@@ -310,7 +312,7 @@ def load_stack_env() -> dict[str, str]:
     # 容器注入的环境变量要能覆盖文件，否则 docker-compose 里调的参数根本不生效。
     # 只收已在文件里出现过的键和本项目前缀的键，避免把 PATH 之类无关变量混进来。
     for key, value in os.environ.items():
-        if key in env or key.startswith(("PING0_", "MIHOMO_", "CONTROLLER_", "SUBSTORE_")):
+        if key in env or key.startswith(("PING0_", "MIHOMO_", "CONTROLLER_", "SUBSTORE_", "SYNC_")):
             env[key] = value
     return env
 
@@ -1101,8 +1103,9 @@ def find_cached_subscription_resource(name: str) -> bytes | None:
 
 def refresh_live_flow(name: str) -> dict | None:
     encoded_name = urllib.parse.quote(name, safe="")
+    internal_url = (load_stack_env().get("SUBSTORE_INTERNAL_URL", DEFAULT_SUBSTORE_INTERNAL_URL) or DEFAULT_SUBSTORE_INTERNAL_URL).rstrip("/")
     try:
-        response = json.loads(http_request(f"http://127.0.0.1:3002/api/sub/flow/{encoded_name}", timeout=15).decode("utf-8"))
+        response = json.loads(http_request(f"{internal_url}/api/sub/flow/{encoded_name}", timeout=15).decode("utf-8"))
         data = response.get("data")
         if response.get("status") == "success" and isinstance(data, dict):
             cache_flow_result(name, data)
@@ -1560,22 +1563,8 @@ class Ping0HTMLParser(HTMLParser):
         self._div_depth -= 1
 
 
-class Ping0BrowserUnavailable(RuntimeError):
-    """浏览器检测服务不可用，可回退到直连抓取。"""
-
-
-class Ping0BrowserBusy(RuntimeError):
-    """浏览器正被另一个节点的人工验证占着。
-
-    不能回退到直连抓取：那会临时把出口策略组切走，把挂起会话的节点切换一起搞乱。
-    """
-
-
 class Ping0CaptchaBlocked(RuntimeError):
-    """被 Cloudflare 挡住且没有开人工验证——交给上层换数据源。
-
-    定义在 auto_sync 里：ping0_browser 本来就依赖 auto_sync，反过来 import 会成环。
-    """
+    """被 Cloudflare 挡住——交给上层借道查询或换备用数据源。"""
 
     def __init__(self, ip: str, url: str = "") -> None:
         self.ip = ip
@@ -1757,67 +1746,72 @@ def parse_ping0_home_result(body: bytes) -> dict[str, object]:
     }
 
 
-def ping0_browser_json(
-    url: str,
-    *,
-    method: str = "GET",
-    payload: dict[str, object] | None = None,
-    timeout: int = 20,
-) -> dict[str, object]:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    try:
-        raw = http_request(
-            url,
-            method=method,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            timeout=timeout,
-        )
-    except urllib.error.HTTPError as exc:
-        # 409 这类状态里带着有用的 JSON（比如“正被另一个人工验证占用”），要读出来
-        try:
-            raw = exc.read()
-        except Exception:  # noqa: BLE001
-            raw = b""
-    except Exception as exc:  # noqa: BLE001
-        raise Ping0BrowserUnavailable(f"无法连接 Ping0 浏览器服务：{redact_sensitive(exc)}") from exc
-    try:
-        body = json.loads(raw.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError as exc:
-        raise Ping0BrowserUnavailable("Ping0 浏览器服务返回了非 JSON 响应") from exc
-    return body if isinstance(body, dict) else {}
+def final_match_target(rules: list[dict]) -> str | None:
+    """最终兜底规则（MATCH）指向的策略组。"""
+    for rule in reversed(rules):
+        if str(rule.get("type", "")).lower() == "match" and rule.get("proxy"):
+            return str(rule["proxy"])
+    return None
 
 
-def probe_ping0_with_browser(browser_url: str, proxy_name: str) -> dict[str, object]:
-    """用真实浏览器经指定节点访问 ping0.cc。
+def is_selector(item: object) -> bool:
+    return isinstance(item, dict) and str(item.get("type", "")).lower() == "selector"
 
-    浏览器自己会把 Cloudflare 的 JS 校验跑完，全程不需要人参与；
-    真过不去时服务返回 captcha，由上层换数据源。
+
+def selection_plan(
+    proxies: dict[str, object],
+    rules: list[dict],
+    node: str,
+    mode: str = "",
+    max_depth: int = 4,
+) -> list[tuple[str, str]]:
+    """计算「让流量经过 node」需要执行的切换动作。
+
+    返回 [(策略组, 目标成员), ...]，按顺序执行即可。找不到可达路径时返回空列表。
     """
-    base = browser_url.rstrip("/")
-    body = ping0_browser_json(
-        f"{base}/check",
-        method="POST",
-        payload={
-            "proxy": proxy_name,
-            "wait": PING0_TIMEOUT_SECONDS,
-        },
-        timeout=PING0_BROWSER_TIMEOUT_SECONDS,
-    )
+    roots: list[str] = []
+    if mode == "global":
+        roots.append("GLOBAL")
+    match_target = final_match_target(rules)
+    if match_target:
+        roots.append(match_target)
+    roots.append("GLOBAL")
 
-    status = str(body.get("status") or "")
-    data = body.get("data") if isinstance(body.get("data"), dict) else {}
-    message = str(body.get("message") or "")
+    seen: set[str] = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        plan = _walk_plan(proxies, root, node, [], 0, max_depth)
+        if plan:
+            return plan
+    return []
 
-    if status == "busy":
-        raise Ping0BrowserBusy(message or "Ping0 浏览器正被上一次检测占用")
 
-    if status == "captcha":
-        raise Ping0CaptchaBlocked(str(data.get("ip") or ""), str(data.get("url") or ""))
-
-    if status == "success" and data:
-        return dict(data)
-    raise Ping0BrowserUnavailable(message or "Ping0 浏览器服务未返回结果")
+def _walk_plan(
+    proxies: dict[str, object],
+    group: str,
+    node: str,
+    acc: list[tuple[str, str]],
+    depth: int,
+    max_depth: int,
+) -> list[tuple[str, str]]:
+    item = proxies.get(group)
+    if not is_selector(item):
+        return []
+    members = [str(name) for name in (item.get("all") or [])]
+    if node in members:
+        return acc + [(group, node)]
+    if depth >= max_depth:
+        return []
+    for member in members:
+        if member in [step[0] for step in acc]:
+            continue
+        if is_selector(proxies.get(member)):
+            plan = _walk_plan(proxies, member, node, acc + [(group, member)], depth + 1, max_depth)
+            if plan:
+                return plan
+    return []
 
 
 @contextmanager
@@ -1827,11 +1821,6 @@ def route_through_node(proxy_name: str):
     mihomo 的 X-Mihomo-Proxy 请求头实测不会改变出口节点，直连抓取必须借控制接口
     切换策略组，否则拿到的始终是「当前出口线路」的结果而不是目标节点的结果。
     """
-    try:
-        from scripts.ping0_browser import selection_plan
-    except ImportError:  # 以脚本方式启动时 scripts 目录本身就在 sys.path 里
-        from ping0_browser import selection_plan
-
     env = load_stack_env()
     controller_addr = env.get("CONTROLLER_ADDR", "0.0.0.0:19090").strip() or "0.0.0.0:19090"
     secret = env.get("CONTROLLER_SECRET", "123456").strip() or "123456"
@@ -2329,9 +2318,6 @@ def probe_ping0_ip_page(ip: str, timeout: int = PING0_TIMEOUT_SECONDS) -> dict[s
 
 
 def probe_ping0_via_proxy(proxy_name: str, *, fresh: bool = False) -> dict[str, object]:
-    env = load_stack_env()
-    browser_url = (env.get("PING0_BROWSER_URL", DEFAULT_PING0_BROWSER_URL) or "").strip()
-
     # 先确认目标节点的出口 IP：命中缓存就能跳过整个抓取流程。
     # 结果按出口 IP 索引，所以缓存里的就是那个出口的真实结果——不需要再猜
     # 「这份结果是不是这个节点的」，切换有没有生效由 route_through_node 负责校验。
@@ -2349,8 +2335,7 @@ def probe_ping0_via_proxy(proxy_name: str, *, fresh: bool = False) -> dict[str, 
                 log(f"复用「{proxy_name}」出口 {probe_ip} 的检测结果（{cached.get('cachedAge')} 秒前）")
                 return cached
 
-    # 1) 先直连抓取。它不启动浏览器，也就没有浏览器指纹——实测多数节点直连就能
-    #    拿到真实数据，反而是浏览器更容易被 Cloudflare 判成机器人。而且快得多。
+    # 1) 直连抓取首页，拿到服务端渲染的风控数据
     blocked = ""
     try:
         result = probe_ping0_direct(proxy_name, probe_ip)
@@ -2358,20 +2343,9 @@ def probe_ping0_via_proxy(proxy_name: str, *, fresh: bool = False) -> dict[str, 
         return result
     except Ping0CaptchaBlocked as exc:
         blocked = str(exc)
-        log(f"直连抓取「{proxy_name}」被 Cloudflare 挡住，改用浏览器")
+        log(f"直连抓取「{proxy_name}」被 Cloudflare 挡住，尝试借道查询 IP 结果页或备用数据源")
 
-    # 2) 浏览器：直连被挡时才有必要开，靠真实浏览器把 Cloudflare 的校验跑完
-    if browser_url and blocked:
-        try:
-            result = probe_ping0_with_browser(browser_url, proxy_name)
-            ping0_cache_store(result, probe_ip)
-            return result
-        except Ping0CaptchaBlocked as exc:
-            blocked = str(exc)
-        except Ping0BrowserUnavailable as exc:
-            log(f"Ping0 浏览器服务不可用：{redact_sensitive(exc)}")
-
-    # 3) 借当前出口查「指定 IP」结果页：目标出口被判高风险时，换一条还没被拉黑的
+    # 2) 借当前出口查「指定 IP」结果页：目标出口被判高风险时，换一条还没被拉黑的
     #    线路去问 ping0 这个 IP 怎么样，仍然能拿到真实风控百分比。
     if ping0_ip_page_lookup_enabled():
         lookup_ip = probe_ip
@@ -2395,7 +2369,7 @@ def probe_ping0_via_proxy(proxy_name: str, *, fresh: bool = False) -> dict[str, 
             except Exception as exc:  # noqa: BLE001  (这一层是救场，失败就继续往下走)
                 log(f"借道查询 ping0 IP 结果页失败：{redact_sensitive(exc)}")
 
-    # 4) 走到这里说明 ping0 这条路走不通，换不需要验证码的数据源
+    # 3) 走到这里说明 ping0 这条路走不通，换不需要验证码的数据源
     result = degrade_to_fallback(probe_ip or "", blocked or "Ping0 未返回结果")
     ping0_cache_store(result, probe_ip, ttl=PING0_DEGRADED_CACHE_TTL_SECONDS)
     return result
@@ -2469,7 +2443,7 @@ def probe_ping0_direct(proxy_name: str, probe_ip: str = "") -> dict[str, object]
                     return parse_ping0_home_result(page_body)
                 except ValueError as exc:
                     # 部分出口访问首页时会得到纯文本 IP，而不是 HTML 结果页。
-                    # 这代表服务端没有提供风控数据，应继续走浏览器或备用数据源。
+                    # 这代表服务端没有提供风控数据，应继续走借道查询或备用数据源。
                     plain_ip = page_body.decode("utf-8", errors="replace").strip()
                     try:
                         ipaddress.ip_address(plain_ip)
@@ -2497,11 +2471,13 @@ def probe_ping0_direct(proxy_name: str, probe_ip: str = "") -> dict[str, object]
         raise Ping0CaptchaBlocked(ip, PING0_HOME_URL)  # pragma: no cover
 
 
-def resolve_source_url(env: dict[str, str]) -> str:
+def resolve_source_url(env: dict[str, str], *, allow_empty: bool = False) -> str:
     substore_name = env.get("SUBSTORE_SOURCE_NAME", "").strip()
     if substore_name:
         kind = env.get("SUBSTORE_SOURCE_KIND", "sub").strip() or "sub"
         if kind not in {"sub", "collection"}:
+            if allow_empty:
+                return ""
             raise ValueError(f"不支持的 SUBSTORE_SOURCE_KIND: {kind}")
         base_url = env.get("SUBSTORE_BASE_URL", DEFAULT_SUBSTORE_BASE_URL).rstrip("/")
         encoded_name = urllib.parse.quote(substore_name, safe="")
@@ -2511,6 +2487,8 @@ def resolve_source_url(env: dict[str, str]) -> str:
 
     source_url = env.get("SUBSCRIPTION_URL", "").strip()
     if not source_url:
+        if allow_empty:
+            return ""
         raise ValueError("SUBSCRIPTION_URL 未配置")
     return source_url
 
@@ -2763,10 +2741,21 @@ def ensure_rule_data_file(path: Path, url: str, label: str) -> bool:
     return changed
 
 
+def get_controller_base_url(env: dict[str, str] | None = None) -> str:
+    data = env if env is not None else load_stack_env()
+    addr = (data.get("CONTROLLER_ADDR", "127.0.0.1:19090") or "127.0.0.1:19090").strip()
+    host, _, port = addr.rpartition(":")
+    if not host or host in {"0.0.0.0", "*", "::"}:
+        host = "127.0.0.1"
+    return f"http://{host}:{port or '19090'}"
+
+
 def reload_mihomo(secret: str) -> None:
-    payload = json.dumps({"path": MIHOMO_CONFIG_PATH}).encode("utf-8")
+    env = load_stack_env()
+    config_path = (env.get("MIHOMO_CONFIG_PATH") or MIHOMO_CONFIG_PATH).strip() or str(GENERATED_CONFIG_FILE)
+    payload = json.dumps({"path": config_path}).encode("utf-8")
     http_request(
-        "http://127.0.0.1:19090/configs?force=true",
+        f"{get_controller_base_url(env)}/configs?force=true",
         method="PUT",
         data=payload,
         headers={
@@ -3535,38 +3524,52 @@ class SyncHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if self.path == "/status":
-            env = load_stack_env()
-            state = get_state()
-            source_name = env.get("SUBSTORE_SOURCE_NAME", "").strip()
-            response = {
-                "status": "success",
-                "data": {
-                    "sync": state,
-                    "config": {
-                        "mode": "substore" if source_name else "remote",
-                        "sourceKind": env.get("SUBSTORE_SOURCE_KIND", ""),
-                        "sourceName": source_name,
-                        "sourceUrl": resolve_source_url(env),
-                        "sourceTransport": describe_source_transport(env),
-                        "parseFormat": describe_parse_format(env),
-                        "intervalSeconds": env.get("SYNC_INTERVAL_SECONDS", "300"),
+        if parsed.path == "/status":
+            try:
+                env = load_stack_env()
+                state = get_state()
+                source_name = env.get("SUBSTORE_SOURCE_NAME", "").strip()
+                source_url = resolve_source_url(env, allow_empty=True)
+                response = {
+                    "status": "success",
+                    "data": {
+                        "sync": state,
+                        "config": {
+                            "mode": "substore" if source_name else "remote",
+                            "sourceKind": env.get("SUBSTORE_SOURCE_KIND", ""),
+                            "sourceName": source_name,
+                            "sourceUrl": source_url,
+                            "configured": bool(source_url),
+                            "sourceTransport": describe_source_transport(env),
+                            "parseFormat": describe_parse_format(env),
+                            "intervalSeconds": env.get("SYNC_INTERVAL_SECONDS", "300"),
+                        },
                     },
-                },
-            }
-            self._send_json(200, response)
+                }
+                self._send_json(200, response)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"status": "error", "message": redact_sensitive(exc)})
             return
 
-        if self.path == "/sources":
-            self._send_json(200, {"status": "success", "data": fetch_substore_sources()})
+        if parsed.path == "/sources":
+            try:
+                self._send_json(200, {"status": "success", "data": fetch_substore_sources()})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(503, {"status": "error", "message": redact_sensitive(exc)})
             return
 
-        if self.path == "/flow-cache":
-            self._send_json(200, {"status": "success", "data": get_cached_flow_overview()})
+        if parsed.path == "/flow-cache":
+            try:
+                self._send_json(200, {"status": "success", "data": get_cached_flow_overview()})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"status": "error", "message": redact_sensitive(exc)})
             return
 
-        if self.path == "/custom-proxy-groups":
-            self._send_json(200, {"status": "success", "data": get_custom_proxy_groups_payload()})
+        if parsed.path == "/custom-proxy-groups":
+            try:
+                self._send_json(200, {"status": "success", "data": get_custom_proxy_groups_payload()})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"status": "error", "message": redact_sensitive(exc)})
             return
 
         if parsed.path.startswith("/substore-flow/"):
@@ -3613,15 +3616,6 @@ class SyncHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     200,
                     {"status": "success", "data": probe_ping0_via_proxy(proxy_name, fresh=fresh)},
-                )
-            except Ping0BrowserBusy as exc:
-                self._send_json(
-                    200,
-                    {
-                        "status": "busy",
-                        "message": str(exc),
-                        "data": {"busy": True, "message": str(exc)},
-                    },
                 )
             except ValueError as exc:
                 self._send_json(400, {"status": "error", "message": str(exc)})
@@ -3767,13 +3761,22 @@ class SyncHandler(BaseHTTPRequestHandler):
 
 
 def loop_sync() -> None:
+    idle_logged = False
     while True:
-        try:
-            sync_once(trigger="scheduled")
-        except Exception as exc:  # noqa: BLE001
-            error = redact_sensitive(exc)
-            set_state(last_status="error", last_error=error)
-            log(f"同步失败: {error}")
+        env = load_stack_env()
+        if not resolve_source_url(env, allow_empty=True):
+            if not idle_logged:
+                log("尚未配置订阅来源，等待用户在面板中填写订阅链接")
+                idle_logged = True
+            set_state(last_status="idle", last_error=None)
+        else:
+            idle_logged = False
+            try:
+                sync_once(trigger="scheduled")
+            except Exception as exc:  # noqa: BLE001
+                error = redact_sensitive(exc)
+                set_state(last_status="error", last_error=error)
+                log(f"同步失败: {error}")
 
         env = load_stack_env()
         try:
@@ -3786,8 +3789,8 @@ def loop_sync() -> None:
 def main() -> int:
     thread = threading.Thread(target=loop_sync, daemon=True)
     thread.start()
-    server = ThreadingHTTPServer(("0.0.0.0", SYNC_API_PORT), SyncHandler)
-    log(f"控制接口已监听 {SYNC_API_PORT}")
+    server = ThreadingHTTPServer((SYNC_BIND_HOST, SYNC_API_PORT), SyncHandler)
+    log(f"控制接口已监听 {SYNC_BIND_HOST}:{SYNC_API_PORT}")
     server.serve_forever()
     return 0
 
