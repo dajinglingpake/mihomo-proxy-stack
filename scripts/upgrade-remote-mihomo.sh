@@ -124,6 +124,8 @@ sync_project() {
   tar \
     --exclude './.git' \
     --exclude './.codex' \
+    --exclude './dist' \
+    --exclude './.build-cache' \
     --exclude './.debug-substore-*.js' \
     --exclude './metacubexd-gh-pages.zip' \
     --exclude './.ping0-profile' \
@@ -132,6 +134,8 @@ sync_project() {
     --exclude './.ping0-exit-cache.json' \
     --exclude './.ping0-exit-cache.json.tmp' \
     --exclude './config/*.local.*' \
+    --exclude './sub-store-data/*.json' \
+    --exclude './sub-store-data/rendered-config-cache' \
     --exclude './scripts/upgrade-remote-mihomo.local.env' \
     -C "$ROOT" \
     -cf - . | ssh_remote "tar -C $(shell_quote "$REMOTE_DIR") -xmf -"
