@@ -21,7 +21,7 @@ BEGIN
       VALUE "InternalName", "MihomoStack\0"
       VALUE "OriginalFilename", "MihomoStack.exe\0"
       VALUE "ProductName", "Mihomo Stack\0"
-      VALUE "ProductVersion", "1.278.1\0"
+      VALUE "ProductVersion", "1.281.1\0"
     END
   END
   BLOCK "VarFileInfo"

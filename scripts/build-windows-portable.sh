@@ -11,15 +11,16 @@ default_from_compose() {
   printf '%s' "${value:-$fallback}"
 }
 
-MIHOMO_VERSION="${MIHOMO_VERSION:-$(default_from_compose '.*metacubex\/mihomo:\(v[0-9.]*\).*' 'v1.19.34')}"
-METACUBEXD_VERSION="${METACUBEXD_VERSION:-$(default_from_compose '.*METACUBEXD_VERSION:-\([^}]*\)}.*' '1.278.1')}"
-CONFIG_HELPER_CACHE_BUST="${CONFIG_HELPER_CACHE_BUST:-$(default_from_compose '.*CONFIG_HELPER_CACHE_BUST:-\([^}]*\)}.*' 'v12781-device-access-pac')}"
-SUBSTORE_IMAGE="${SUBSTORE_IMAGE:-$(default_from_compose '.*\(xream\/sub-store:[0-9.]*\).*' 'xream/sub-store:2.44.43')}"
+MIHOMO_VERSION="${MIHOMO_VERSION:-$(default_from_compose '.*metacubex\/mihomo:\(v[0-9.]*\).*' 'v1.19.35')}"
+METACUBEXD_VERSION="${METACUBEXD_VERSION:-$(default_from_compose '.*METACUBEXD_VERSION:-\([^}]*\)}.*' '1.281.1')}"
+CONFIG_HELPER_CACHE_BUST="${CONFIG_HELPER_CACHE_BUST:-$(default_from_compose '.*CONFIG_HELPER_CACHE_BUST:-\([^}]*\)}.*' 'v12811-device-access-pac')}"
+SUBSTORE_IMAGE="${SUBSTORE_IMAGE:-$(default_from_compose '.*\(xream\/sub-store:[0-9.]*\).*' 'xream/sub-store:2.45.0')}"
 PYTHON_EMBED_VERSION="${PYTHON_EMBED_VERSION:-3.12.10}"
-NODE_WIN_VERSION="${NODE_WIN_VERSION:-22.14.0}"
+NODE_WIN_VERSION="${NODE_WIN_VERSION:-22.24.0}"
 REQUESTS_VERSION="${REQUESTS_VERSION:-2.34.2}"
-TZDATA_VERSION="${TZDATA_VERSION:-2025.2}"
+TZDATA_VERSION="${TZDATA_VERSION:-2026.6}"
 INCLUDE_GEO="${INCLUDE_GEO:-1}"
+REFRESH_GEO="${REFRESH_GEO:-1}"
 BUILD_PORTABLE_ZIP="${BUILD_PORTABLE_ZIP:-0}"
 
 CACHE_DIR="${CACHE_DIR:-$ROOT/.build-cache}"
@@ -244,6 +245,8 @@ PING0_CACHE_TTL_SECONDS="21600"
 EOF
 
 if [ "$INCLUDE_GEO" = "1" ]; then
+  GEO_CACHE_DIR="$CACHE_DIR/geo"
+  mkdir -p "$GEO_CACHE_DIR"
   GEO_SPECS=(
     "Country.mmdb|https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb"
     "geoip.metadb|https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"
@@ -252,10 +255,22 @@ if [ "$INCLUDE_GEO" = "1" ]; then
   for spec in "${GEO_SPECS[@]}"; do
     fname="${spec%%|*}"
     url="${spec#*|}"
-    if [ -s "$ROOT/config/$fname" ]; then
+    cached_geo="$GEO_CACHE_DIR/$fname"
+    if [ "$REFRESH_GEO" = "1" ]; then
+      tmp_geo="${cached_geo}.part"
+      echo "[geo] refreshing $fname from $url"
+      if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 180 -o "$tmp_geo" "$url"; then
+        mv "$tmp_geo" "$cached_geo"
+      else
+        rm -f "$tmp_geo"
+        echo "[geo] warning: failed to refresh $fname, falling back to cache/local" >&2
+      fi
+    fi
+    if [ -s "$cached_geo" ]; then
+      cp "$cached_geo" "$STAGE_DIR/config/$fname"
+    elif [ -s "$ROOT/config/$fname" ]; then
       cp "$ROOT/config/$fname" "$STAGE_DIR/config/$fname"
     else
-      cached_geo="$CACHE_DIR/$fname"
       download_if_missing "$cached_geo" "$url"
       cp "$cached_geo" "$STAGE_DIR/config/$fname"
     fi

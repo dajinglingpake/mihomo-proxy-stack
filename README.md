@@ -13,15 +13,15 @@
 - `Sub-Store`：订阅源管理与导出
 - `mihomo-sync`：订阅同步、流量缓存、面板管理 API
 
-当前组件版本（2026-12-08）：
+当前组件版本（2026-12-24）：
 
 | 组件 | 版本 |
 | --- | --- |
-| Mihomo | 1.19.34 |
-| MetaCubeXD | 1.278.1 |
-| Sub-Store | 2.44.43 |
-| Nginx | 1.31.8 |
-| Python | 3.12.15 |
+| Mihomo | 1.19.35 |
+| MetaCubeXD | 1.281.1 |
+| Sub-Store | 2.45.0 |
+| Nginx | 1.31.11 |
+| Python | 3.12.16 |
 | Requests | 2.34.2 |
 
 外部镜像和 Python 依赖使用固定版本。升级组件时同步修改 Compose、Dockerfile 和远程脚本中的镜像版本；
