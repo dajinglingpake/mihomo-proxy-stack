@@ -114,11 +114,15 @@ class DirectRulesTest(unittest.TestCase):
             "API5-NORMAL-LF.FQNOVEL.COM.": "DIRECT",
             "p3-novel.byteimg.com": "DIRECT",
             "192.168.1.2": "DIRECT",
-            "google.com": "PROXY 192.168.1.2:7890",
-            "fakefqnovel.com": "PROXY 192.168.1.2:7890",
-            "fqnovel.com.example.org": "PROXY 192.168.1.2:7890",
-            "other.byteimg.com": "PROXY 192.168.1.2:7890",
-            "other.p3-novel.byteimg.com": "PROXY 192.168.1.2:7890",
+            "192.168.1.1": "DIRECT",
+            "100.87.34.120": "DIRECT",
+            "10.0.0.1": "DIRECT",
+            "172.16.0.1": "DIRECT",
+            "google.com": "PROXY 192.168.1.2:7890; DIRECT",
+            "fakefqnovel.com": "PROXY 192.168.1.2:7890; DIRECT",
+            "fqnovel.com.example.org": "PROXY 192.168.1.2:7890; DIRECT",
+            "other.byteimg.com": "PROXY 192.168.1.2:7890; DIRECT",
+            "other.p3-novel.byteimg.com": "PROXY 192.168.1.2:7890; DIRECT",
         }
         script = (
             "const vm = require('node:vm'); const assert = require('node:assert/strict');\n"

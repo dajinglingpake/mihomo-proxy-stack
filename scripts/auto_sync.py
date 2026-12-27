@@ -2139,7 +2139,7 @@ def build_proxy_pac(proxy_host: str, proxy_port: str) -> str:
     return (
         "function FindProxyForURL(url, host) {\n"
         "  host = host.toLowerCase().replace(/\\.$/, '');\n"
-        f"  if (isPlainHostName(host) || host === {json.dumps(proxy_host.lower())}) return 'DIRECT';\n"
+        f"  if (isPlainHostName(host) || host === {json.dumps(proxy_host.lower())} || /^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)/.test(host)) return 'DIRECT';\n"
         f"  var rules = {json.dumps(rules)};\n"
         "  for (var i = 0; i < rules.length; i++) {\n"
         "    var domain = rules[i][1].toLowerCase();\n"
@@ -2147,7 +2147,7 @@ def build_proxy_pac(proxy_host: str, proxy_port: str) -> str:
         "      return 'DIRECT';\n"
         "    }\n"
         "  }\n"
-        f"  return {json.dumps('PROXY ' + proxy_host + ':' + str(int(proxy_port)))};\n"
+        f"  return {json.dumps('PROXY ' + proxy_host + ':' + str(int(proxy_port)) + '; DIRECT')};\n"
         "}\n"
     )
 
